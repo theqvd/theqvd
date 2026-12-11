@@ -610,7 +610,8 @@ up.api.group = root
 up.api.stdout.filename = /dev/null
 up.api.stderr.filename = /dev/null
 
-up.api.l7r.address = 172.17.0.1
+# #6103: antes 172.17.0.1 (docker0); el UP ya no usa Docker
+up.api.l7r.address = 127.0.0.1
 up.api.l7r.session.expiration = 300
 up.api.request.timeout = 3000
 up.api.websocket.timeout = 3600
@@ -619,8 +620,10 @@ up.api.session.expiration = 3600
 up.api.default.resolution = 1024x768x24
 up.api.default.kb_layout = us
 
-up.api.docker.uri = http+unix://%2Fvar%2Frun%2Fdocker.sock
-up.api.docker.image.h5gw = theqvd/qvd-nx2v-gateway:latest
+# Acceso HTML5 (#6103): L7R al que se conecta el qvdclient de cada sesión
+# qvd-h5gw@.service y segundos máximos para que la sesión esté lista
+up.api.h5gw.l7r.address = 127.0.0.1
+up.api.h5gw.timeout = 90
 
 # QVD-Admin parameters
 # url of the API

@@ -2015,7 +2015,13 @@ var RFB;
         },
 
         handle_FB_resize: function () {
-            return;
+            // QVD no redimensiona el display, pero el rect hay que consumirlo:
+            // con un "return;" a secas el parser se queda atascado en él y no
+            // pinta nada si el servidor envía ExtendedDesktopSize (x11vnc con
+            // libvncserver >= 0.9.12, el de las distros actuales; #6103).
+            this._FBU.bytes = 0;
+            this._FBU.rects -= 1;
+            return true;
             this._fb_width = this._FBU.width;
             this._fb_height = this._FBU.height;
             this._destBuff = new Uint8Array(this._fb_width * this._fb_height * 4);

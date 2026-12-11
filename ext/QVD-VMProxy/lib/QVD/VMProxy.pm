@@ -6,49 +6,22 @@ use Mojo::Util 'term_escape';
 use Mojo::URL;
 use QVD::Log;
 
-has [qw/url/] => ( is => 'ro' );
-
-sub open_ws {
-    my ($self, $tx, $ua) = @_;
-
-    $ua->websocket($self->url => { Host => 'localhost'} => sub {
-            my ($ua, $ws) = @_;
-
-            ERROR "WebSocket handshake failed!\n" and return unless $ws->is_websocket;
-
-            $ws->on(error => sub {
-                    DEBUG "-- Docker connection error $_[1]\n";
-                    $ws->finish;
-                });
-            $ws->on(finish => sub {
-                    DEBUG "-- Docker connection closed\n";
-                    $tx->finish;
-                });
-            $ws->on(binary => sub {
-                    my ($ws, $message) = @_;
-                    DEBUG "-- Docker >>> WebSocket ($message)\n";
-                    $tx->send({binary => $message});
-                });
-            $tx->on(binary => sub {
-                    my ($tx, $message) = @_;
-                    DEBUG "-- Docker <<< WebSocket ($message)\n";
-                    $ws->send({binary => $message});
-                });
-            $ws->send("START\n");
-        }
-    );
-
-    return $ua;
-}
+has [qw/url path/] => ( is => 'ro' );
 
 sub open {
     my ($self, $tx, $send_qvd_header) = @_;
 
-    my $url = Mojo::URL->new($self->url);
-    my %args = (
-        address => $url->host,
-        port    => $url->port,
-    );
+    # path: socket unix local (sesión HTML5 del UP, #6103); url: TCP (VMA)
+    my %args;
+    if (defined $self->path) {
+        %args = (path => $self->path);
+    } else {
+        my $url = Mojo::URL->new($self->url);
+        %args = (
+            address => $url->host,
+            port    => $url->port,
+        );
+    }
     my $loop = Mojo::IOLoop->singleton;
     my $delay = $loop->delay(
         sub {
@@ -58,7 +31,13 @@ sub open {
         sub {
             my ($delay, $err, $stream) = @_;
 
-            die $err if $err;
+            # Sin die: en el reactor solo se registraría y el WebSocket del
+            # navegador quedaría abierto hasta su inactivity_timeout
+            if ($err) {
+                ERROR "VMProxy connection failed: $err";
+                $tx->finish;
+                return;
+            }
             if($send_qvd_header){
                 $stream->write("GET \/vma\/vnc_connect HTTP/1.1\nConnection: Upgrade\nUpgrade: VNC\n\n");
 
@@ -92,6 +71,7 @@ sub open {
         },
         sub {
             my ($delay, $stream) = @_;
+            return unless $stream;
 
             $stream->timeout(0);
 

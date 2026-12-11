@@ -1,0 +1,88 @@
+#!/bin/bash
+# Sesión HTML5 del Portal de Usuario (#6103), lanzada por qvd-h5gw@.service.
+#
+# Xvfb + qvdclient (headless) + x11vnc sirviendo el VNC en un socket unix,
+# al que se conecta qvd-up-api. Sustituye al contenedor qvd-nx2v-gateway.
+#
+# Entorno (EnvironmentFile de la unit): QVDHOST, QVDPORT, QVDVMID, QVDBEARER
+# (los lee qvdclient), H5GW_RESOLUTION, H5GW_KB_LAYOUT, H5GW_TIMEOUT y
+# H5GW_DIR (directorio de la sesión, donde se crea vnc.sock).
+
+set -u
+
+dir=${H5GW_DIR:?}
+timeout=${H5GW_TIMEOUT:-90}
+qvdclient=${QVDCLIENT:-/usr/lib/qvd/bin/qvdclient}
+
+log() { echo "qvd-h5gw: $*" >&2; }
+
+on_exit() {
+    # Que un SIGTERM de systemctl stop no corte la limpieza a medias
+    trap '' TERM
+    # Las trazas de la sesión se pierden con el RuntimeDirectory: si algo
+    # falla, que queden en el journal de la unit.
+    if [ "$ok" != 1 ]; then
+        tail -n 30 "$dir/qvdclient.log" "$dir/x11vnc.log" >&2 2>/dev/null
+    fi
+    # qvdclient no termina con SIGTERM: sin esto systemd espera a
+    # TimeoutStopSec y la unit acaba en "failed" (como el docker stop de antes)
+    local pids
+    pids=$(jobs -p)
+    [ -n "$pids" ] || return
+    kill $pids 2>/dev/null
+    sleep 1
+    kill -KILL $pids 2>/dev/null
+}
+ok=0
+trap on_exit EXIT
+trap 'exit 0' TERM
+
+# -displayfd: Xvfb elige un display libre y escribe su número cuando está
+# listo. Sin TCP ni socket abstracto: solo el socket de /tmp/.X11-unix, que
+# con PrivateTmp solo ven los procesos de esta sesión.
+Xvfb -displayfd 3 -nolisten tcp -nolisten local -screen 0 "$H5GW_RESOLUTION" \
+    3>"$dir/display" 2>"$dir/xvfb.log" &
+for ((i = 0; i < 100; i++)); do
+    [ -s "$dir/display" ] && break
+    sleep 0.1
+done
+display=$(head -n 1 "$dir/display")
+if [ -z "$display" ]; then
+    log "Xvfb did not start"
+    cat "$dir/xvfb.log" >&2
+    exit 1
+fi
+export DISPLAY=":$display"
+
+setxkbmap "$H5GW_KB_LAYOUT" || log "setxkbmap $H5GW_KB_LAYOUT failed"
+
+# El token va por entorno (QVDBEARER), no por argv
+"$qvdclient" -n -f -K "pc105/$H5GW_KB_LAYOUT" >"$dir/qvdclient.log" 2>&1 &
+client=$!
+
+# Como nx2v.pl: la sesión NX está lista cuando el cliente lo indica
+for ((i = 0; i < timeout * 2; i++)); do
+    grep -q 'Established X server connection' "$dir/qvdclient.log" && break
+    if ! kill -0 "$client" 2>/dev/null; then
+        log "qvdclient exited before the session was established"
+        exit 1
+    fi
+    sleep 0.5
+done
+if ((i >= timeout * 2)); then
+    log "Timeout waiting for qvdclient"
+    exit 1
+fi
+ok=1
+
+# Un solo cliente (qvd-up-api); x11vnc termina al desconectarse, o a los
+# 60 s si nadie se conecta. Solo el socket unix: -rfbport 0 quita el puerto
+# TCP IPv4 pero no el IPv6 (escucharía en [::]:5900 sin contraseña), de ahí
+# -rfbportv6 -1.
+x11vnc -display "$DISPLAY" -unixsock "$dir/vnc.sock" -rfbport 0 -rfbportv6 -1 -nopw \
+    -timeout 60 -skip_keycodes 92,187,188 -o "$dir/x11vnc.log" &
+
+# En cuanto termina cualquiera (Xvfb, qvdclient o x11vnc) se acaba la
+# sesión; systemd mata lo que quede en el cgroup.
+wait -n
+log "session finished"

@@ -1,0 +1,46 @@
+[Unit]
+Description=QVD User Portal HTML5 session %i
+# Una instancia por conexión HTML5, la arranca y la para qvd-up-api (#6103).
+# Los parámetros los escribe qvd-up-api en /run/qvd/h5gw/%i.env.
+# Que las sesiones fallidas no se acumulen como units "failed" (el motivo
+# queda en el journal)
+CollectMode=inactive-or-failed
+
+[Service]
+Type=simple
+Slice=qvd-h5gw.slice
+# '-': se borra al arrancar y systemd lo vuelve a leer en ExecStopPost
+EnvironmentFile=-/run/qvd/h5gw/%i.env
+Environment=H5GW_DIR=/run/qvd-h5gw/%i HOME=/run/qvd-h5gw/%i
+ExecStart=/usr/lib/qvd/bin/qvd-h5gw-session
+# Ojo al depurar: con QVD_DEBUG=1 qvdclient escribe el token (Bearer) en su
+# log, que acaba en el journal si la sesión falla
+# El fichero lleva el token: fuera en cuanto el proceso lo ha leído
+ExecStartPost=+/bin/rm -f /run/qvd/h5gw/%i.env
+ExecStopPost=+/bin/rm -f /run/qvd/h5gw/%i.env
+TimeoutStopSec=10
+
+RuntimeDirectory=qvd-h5gw/%i
+RuntimeDirectoryMode=0700
+
+# Usuario dinámico distinto por sesión (sin User= todas las instancias
+# compartirían el usuario "qvd-h5gw"), sin acceso al resto del sistema
+DynamicUser=yes
+User=h5gw-%i
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+# Límites por sesión (uso medido: ~126 MB RSS)
+MemoryMax=256M
+TasksMax=32

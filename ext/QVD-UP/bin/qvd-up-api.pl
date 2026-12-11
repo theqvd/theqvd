@@ -34,7 +34,6 @@ use QVD::VMProxy;
 
 ##### GLOBAL VARIABLES #####
 my $MOJO_DB;
-my $UA = Mojo::UserAgent->new->inactivity_timeout(0);;
 
 ##### PLUGINS #####
 
@@ -501,6 +500,10 @@ group {
             user_id => $session_up->data->{user_id},
             vm_id =>  $vm_id,
             auth_params_id => $session_up->data->{auth_params_id},
+            # #6103: qvdclient autentica dos veces con el token (list_of_vm y
+            # connect_to_vm); de un solo uso, la segunda falla con "Session
+            # expired". Mismo cambio que en devel-archive-2026-08-20 (#6144).
+            multi_use => 1,
         } );
         my $token = encode_base64($session_l7r->token);
         chomp($token);
@@ -713,7 +716,19 @@ group {
             $c->app->log->debug("VM Proxy WebSocket opened");
             $c->on(finish => sub { $c->app->log->debug( "VM Proxy WebSocket closed" ); } );
 
-            my $l7r_address = cfg('up.api.l7r.address');
+            # #6103: estos valores acaban en el entorno de la sesión
+            # qvd-h5gw@.service, se validan aquí. El token es base64 sin
+            # codificar en la URL, así que un '+' llega como espacio.
+            # La profundidad (screen.colorDepth: 24, 30, 32...) se ignora y
+            # la sesión va siempre a 24 bits, que es lo que admite Xvfb.
+            (my $token = $json->{token}) =~ tr/ /+/;
+            my ($width, $height) = $json->{resolution} =~ /^(\d{2,5})x(\d{2,5})(?:x\d{1,2})?$/;
+            return $c->render_error(message => "Invalid parameter", code => 400)
+                unless $token =~ m{^[A-Za-z0-9+/=]{1,256}$}
+                    && defined $width
+                    && $json->{kb_layout} =~ /^[A-Za-z][A-Za-z0-9_-]{0,31}$/;
+
+            my $l7r_address = cfg('up.api.h5gw.l7r.address');
             my $l7r_port = cfg('l7r.port');
             my $broker = QVD::UP::H5GW::SessionManager->new( host => $l7r_address, port => $l7r_port );
 
@@ -733,33 +748,21 @@ group {
 
             $tx->on(finish => sub { $broker->stop_tunnel(); } );
 
-            Mojo::IOLoop::singleton->delay(
-                sub {
-                    my ($delay) = @_;
-                    my $end = $delay->begin;
-                    $c->app->log->debug("Create tunnel to L7R $l7r_address:$l7r_port");
-                    $c->app->log->debug("Keyboard layout: $json->{kb_layout}");
-                    $broker->start_tunnel(
-                        {
-                            'vm_id' => $vm_id,
-                            'token' => $json->{token},
-                            'resolution' => $json->{resolution} // cfg('up.api.default.resolution'),
-                            'kb_layout' => $json->{kb_layout} // cfg('up.api.default.kb_layout'),
-                        },
-                        sub { $end->(); }
-                    );
+            $c->app->log->debug("Create tunnel to L7R $l7r_address:$l7r_port");
+            $c->app->log->debug("Keyboard layout: $json->{kb_layout}");
+            $broker->start_tunnel(
+                {
+                    'vm_id' => $vm_id,
+                    'token' => $token,
+                    'resolution' => "${width}x${height}x24",
+                    'kb_layout' => $json->{kb_layout} // cfg('up.api.default.kb_layout'),
                 },
                 sub {
-                    my ($delay) = @_;
-                    my $url = $broker->attach_url();
-                    $c->app->log->debug("Create tunnel to H5GW $url");
-                    my $proxy = QVD::VMProxy->new( 
-                        url  => $url,
-                    );
-
-                    # NOTE: User Agent must be global because other way
-                    # it is lost from current context
-                    $proxy->open_ws($tx, $UA);
+                    my ($err) = @_;
+                    return $tx->finish if defined $err;
+                    my $path = $broker->socket_path();
+                    $c->app->log->debug("Create tunnel to H5GW $path");
+                    QVD::VMProxy->new( path => $path )->open($tx);
                 }
             );
 
