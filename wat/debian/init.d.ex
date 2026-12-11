@@ -11,7 +11,7 @@
 #                    <...>
 ### END INIT INFO
 
-# Author: unknown <nicolas.arenas@gmail.com>
+# Author: The QVD Team <qvd@qindel.com>
 
 # Do NOT "set -e"
 

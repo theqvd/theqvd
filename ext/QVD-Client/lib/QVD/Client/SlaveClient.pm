@@ -65,7 +65,7 @@ sub new {
     $opts{'slave.port'} = $slave_port;
 
     if ($WINDOWS) {
-        DEBUG "Calling QVD::Client::SlaveClient::Windows->new(@{[%opts]})";
+        DEBUG "Calling QVD::Client::SlaveClient::Windows->new(" . join(', ', map { "$_: " . (/\.key$/ ? '***' : $opts{$_}) } sort keys %opts) . ")";
         return QVD::Client::SlaveClient::Windows->new(%opts);
     } else {
         return QVD::Client::SlaveClient::Unix->new(%opts);

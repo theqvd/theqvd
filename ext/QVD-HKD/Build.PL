@@ -9,6 +9,21 @@ if  ( defined $ENV{BUILD_NUMBER} ) {
     $SUF_VERSION = '.' . $ENV{BUILD_NUMBER} ;
 }
 
+sub ACTION_install {
+    my $self = shift;
+
+    # If QVD is being updated, a backup of the previous template will be made.
+    my $old_template = "/etc/qvd/templates/lxc.mt";
+    if (-e $old_template) {
+        my $timestamp = time;
+        my $backup_old_template = dirname($old_template) . "/lxc.mt.$timestamp.bak";
+        rename($old_template, $backup_old_template)
+            or warn "Could not back up $old_template to $backup_old_template: $!";
+        print "Backed up $old_template to $backup_old_template\n";
+    }
+    $self->SUPER::ACTION_install();
+}
+
 my $build = Module::Build->new(
     module_name      => 'QVD::HKD',
     dist_author      => 'QVD Team <qvd@qindel.com',
@@ -37,6 +52,7 @@ my $build = Module::Build->new(
         'EV' => '4.0',
         'Fcntl::Packer' => '0.02',
         'File::Slurp' => '0',
+        'IO::Interface' => '1.09',
         'JSON' => 0,
         'Linux::Inotify2' => '2.2',
         'Linux::Proc::Mountinfo' => '0.01',

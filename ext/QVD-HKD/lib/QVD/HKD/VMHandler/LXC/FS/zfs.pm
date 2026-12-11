@@ -175,9 +175,7 @@ Changing those values requires restarting the HKD.
 
 =head1 AUTHORS
 
-Cristian Villegas (cvillegas@qindel.com).
-
-Salvador Fandiño.
+The QVD Team E<lt>qvd@qindel.comE<gt>
 
 =head1 COPYRIGHT AND LICENSE
 

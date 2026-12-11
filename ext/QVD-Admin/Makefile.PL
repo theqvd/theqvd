@@ -11,7 +11,7 @@ if  ( defined $ENV{BUILD_NUMBER} ) {
 
 WriteMakefile(
     NAME          => 'QVD::Admin',
-    AUTHOR        => 'QVD Team <qvd@qindel.es>',
+    AUTHOR        => 'The QVD Team <qvd@qindel.com>',
     VERSION	     => '3.5'.$SUF_VERSION ,
     ABSTRACT      => 'QVD::Admin',
     EXE_FILES     => [ qw(bin/qvd-admin.pl bin/qvd-spy) ],

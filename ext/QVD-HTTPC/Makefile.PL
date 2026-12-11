@@ -10,7 +10,7 @@ if  ( defined $ENV{BUILD_NUMBER} ) {
 
 WriteMakefile(
     NAME                => 'QVD::HTTPC',
-    AUTHOR              => 'Salvador Fandino <sfandino@yahoo.com>',
+    AUTHOR              => 'The QVD Team <qvd@qindel.com>',
     VERSION	            => '3.5'.$SUF_VERSION,
     ABSTRACT            => 'lib/QVD/HTTPC.pm',
     PL_FILES            => {},

@@ -50,12 +50,12 @@ sub _make_request {
     return undef unless $self->{httpc};
     my $method = shift;
     my @query;
-    my @unsafe_query; # use a simple heuristic to remove passwords from the logs
+    my @unsafe_query; # use a simple heuristic to remove passwords, tokens and keys from the logs
     while (@_) {
 	my $key = shift;
 	my $value = shift;
 	push @query, uri_escape($key).'='.uri_escape($value);
-        push @unsafe_query, ($key =~ /passw(?:or)?d/ ? uri_escape($key) .'=*****' : $query[-1])
+        push @unsafe_query, ($key =~ /passw(?:or)?d|token|\.key$/ ? uri_escape($key) .'=*****' : $query[-1])
     }
     my $query = (@query ? '?'.join('&', @query) : '');
     my $unsafe_query = (@unsafe_query ? '?'.join('&', @unsafe_query) : '');
@@ -128,7 +128,7 @@ result.
 
 =head1 AUTHOR
 
-Salvador FandiE<ntilde>o (sfandino@yahoo.com).
+The QVD Team E<lt>qvd@qindel.comE<gt>
 
 =head1 COPYRIGHT
 

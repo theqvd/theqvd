@@ -1,4 +1,4 @@
-Usage: C:/Users/Salva/AppData/Local/Temp/06GbLAzJZJ/msys2-i686-20161025.exe [options] Key=Value
+Usage: msys2-installer-dir/msys2-i686-20161025.exe [options] Key=Value
 
 Options:
   -?, -h, --help                       Displays this help.

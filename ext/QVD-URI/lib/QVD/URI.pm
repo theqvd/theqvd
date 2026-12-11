@@ -64,7 +64,7 @@ espaces.
 
 =head1 AUTHORS
 
-Salvador FandiE<ntilde>o (sfandino@yahoo.com).
+The QVD Team E<lt>qvd@qindel.comE<gt>
 
 =head1 COPYRIGHT
 

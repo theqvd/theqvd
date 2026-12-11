@@ -1,6 +1,6 @@
 package QVD::Client::USB;
 use Exporter 'import';
-@EXPORT_OK = qw/list_devices get_busid/;
+@EXPORT_OK = qw/list_devices get_busid read_devid_from_bus/;
 
 use strict;
 use QVD::Log;
@@ -118,7 +118,7 @@ sub get_busid {
         or do { ERROR "Can't open $usbroot" ; return; };
 
     while ( defined(my $busid = readdir($device_dir)) ){
-        if ( $devid eq _read_devid_from_bus($busid)) {
+        if ( $devid eq read_devid_from_bus($busid)) {
             $target_busid = $busid;
         }
     }
@@ -128,13 +128,13 @@ sub get_busid {
     return $target_busid;
 }
 
-=head2_read_devid_from_bus($busid)
+=head2 read_devid_from_bus($busid)
 
 Read device id connected to busid
 
 =cut
 
-sub _read_devid_from_bus {
+sub read_devid_from_bus {
     my $busid = shift;
     my $vendorid;
     my $productid;

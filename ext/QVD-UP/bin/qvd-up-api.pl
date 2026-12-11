@@ -1,7 +1,13 @@
 #!/usr/lib/qvd/bin/perl
 use strict;
 
+# Since QVD 4.3.6 (#6104) this script is mounted inside qvd-api.pl (plugin
+# Mount). QVD::Config::Core is then already loaded with api.conf, so the
+# @FILES list below only applies when this script runs standalone; mounted,
+# /etc/qvd/up-api.conf is ignored and a warning is logged at startup (#6141).
+my $EMBEDDED;
 BEGIN {
+    $EMBEDDED = exists $INC{'QVD/Config/Core.pm'};
     $QVD::Config::USE_DB = 1;
     @QVD::Config::Core::FILES = (
         '/etc/qvd/up-api.conf',
@@ -17,6 +23,7 @@ use MojoX::Session;
 use Mojo::Pg;
 use Mojo::JSON qw(encode_json);
 use Mojo::ByteStream 'b';
+use Mojo::Util 'url_escape';
 use MIME::Base64 'encode_base64';
 use Try::Tiny;
 use HTTP::BrowserDetect;
@@ -65,6 +72,9 @@ helper(register_channels => \&register_channels);
 my $api_url = cfg('up.api.url');
 my $cert_path = cfg('path.up.api.ssl.cert');
 my $key_path = cfg('path.up.api.ssl.key');
+# url_escape: the cipher list is interpolated into the hypnotoad listen URL
+# query string, so a WAT-edited value with &, # ... could break URL parsing.
+my $ciphers = url_escape(cfg('up.api.options.SSL_cipher_list'));
 my $path_run = cfg('path.run');
 unless ( -e $path_run and -d $path_run ) { mkdir $path_run; }
 die "Certificate $cert_path file does not exist" unless (-e $cert_path);
@@ -72,7 +82,9 @@ die "Private key $key_path file does not exist" unless (-e $key_path);
 
 app->config(
     hypnotoad => {
-        listen => ["$api_url?cert=${cert_path}&key=${key_path}"],
+        # Restrict ciphers (up.api.options.SSL_cipher_list): without it,
+        # IO::Socket::SSL's default cipher list enables 3DES (SWEET32)
+        listen => ["$api_url?cert=${cert_path}&key=${key_path}&ciphers=${ciphers}"],
         accepts => 1000,
         clients => 1000,
         workers => 4,
@@ -83,6 +95,17 @@ app->config(
 # Intended to store log info about the API
 
 app->log( Mojo::Log->new( path => cfg('log.up.api.filename'), level => 'debug' ) );
+
+# Mounted, app->log writes to log.up.api.filename, not to qvd-api's log, so
+# the warning also goes to STDERR (journal of qvd-api, before daemonizing).
+if ($EMBEDDED and -e '/etc/qvd/up-api.conf') {
+    my $msg = '/etc/qvd/up-api.conf exists but is ignored since QVD 4.3.6: '
+            . 'the User Portal API runs inside qvd-api and reads /etc/qvd/api.conf. '
+            . 'Move its settings (up.api.*, up.*, path.up.*) to /etc/qvd/api.conf '
+            . 'or to the database (WAT > Configuration) and remove the file.';
+    app->log->warn($msg);
+    warn "$msg\n";
+}
 
 # Response hooks
 
@@ -251,9 +274,23 @@ group {
                 $c->stash({session => $session});
                 $is_logged = 1;
             }
-            $session->flush;
+
+            # #3363: bajo hypnotoad con varios workers, peticiones
+            # concurrentes de la misma sesión pueden chocar contra el
+            # aislamiento serializable de postgres al actualizar expires
+            # ("could not serialize access due to concurrent update").
+            # Mismo patrón de reintento que
+            # QVD::API::REST::Model::credentials_provided (sesión de admin).
+            for (1 .. 5) {
+                eval { $session->flush };
+                last unless $@;
+            }
+            if ($@) {
+                $is_logged = 0;
+                $message = "Problems to update expiration time in session";
+            }
         }
-        
+
         if(!$is_logged){
             $c->render_error(message => $message, code => 401);
         }

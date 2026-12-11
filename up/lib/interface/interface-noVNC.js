@@ -702,7 +702,9 @@ var UI;
             }
 
             var resolution = screen.width + 'x' + screen.height + 'x' + screen.colorDepth;
-            var path = 'api/desktops/' + vmId + '/connect?token=' + token + '&resolution=' + resolution + '&kb_layout=' + kbLayout;
+            // #6104: qvd-up-api ya no escucha en su propio puerto (4433), se
+            // monta bajo /up en el mismo proceso que la API de administración.
+            var path = 'up/api/desktops/' + vmId + '/connect?token=' + token + '&resolution=' + resolution + '&kb_layout=' + kbLayout;
 
             if (!UI.initRFB()) return;
 

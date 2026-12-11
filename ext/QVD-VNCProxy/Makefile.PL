@@ -19,5 +19,5 @@ WriteMakefile(
     },
     EXE_FILES     => [ 'bin/qvd-vnc-proxy' ],
     ABSTRACT      => 'lib/QVD/VNCProxy.pm',
-    AUTHOR        => 'Salvador Fandino <sfandino@yahoo.com>'
+    AUTHOR        => 'The QVD Team <qvd@qindel.com>'
 );

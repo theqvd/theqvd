@@ -40,7 +40,7 @@ sub _process_request {
             while (@p) {
                 my $k = shift @p;
                 my $v = shift @p;
-                $v = '***' if $k =~ /passw(?:or)?d/;
+                $v = '***' if $k =~ /passw(?:or)?d|token|\.key$/;
                 push @args, "$k: $v";
             }
             DEBUG "SimpleRPC serving $name(" . join(', ', @args) . ")";
@@ -136,7 +136,7 @@ in the implementation class.
 
 =head1 AUTHOR
 
-Salvador FandiE<ntilde>o (sfandino@yahoo.com).
+The QVD Team E<lt>qvd@qindel.comE<gt>
 
 =head1 COPYRIGHT
 

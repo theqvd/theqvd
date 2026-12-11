@@ -22,17 +22,37 @@ sub new_vm_handler {
 sub new {
     my $class = shift;
     my $self = $class->SUPER::new(@_);
-    my $cgroups_version = $self->_cgroups_version;
-    ($cgroups_version eq "cgroup2") ? $self->_config_cgroups : LOGDIE "The filesystem mounted at $self->_cfg('path.cgroup') is not a cgroup v2 filesystem.";
-    INFO "Detected cgroups version: $cgroups_version";
+    $self->_setup_cgroups;
+    INFO "Detected cgroups version: $self->{cgroup_version}";
     $self
 }
 
 sub on_config_changed {
     my $self = shift;
-    my $cgroups_version = $self->_cgroups_version;
-    ($cgroups_version eq "cgroup2") ? $self->_config_cgroups : LOGDIE "The filesystem mounted at $self->_cfg('path.cgroup') is not a cgroup v2 filesystem."; 
+    $self->_setup_cgroups;
 }
+
+# Unified cgroup2 hosts (Rocky 9/10, Ubuntu 22.04+) are handled as
+# before. Legacy cgroup v1 hosts (Rocky 8: kernel 4.18 and the lxc 3.0.4
+# of EPEL 8, which can not run QVD containers on cgroup2: no eBPF device
+# controller) and hybrid ones (v1 controllers plus an empty cgroup2
+# mount at <path.cgroup>/unified) use the v1 controllers.
+sub _setup_cgroups {
+    my $self = shift;
+    my $path = $self->_cfg('path.cgroup');
+    my $fs_type = $self->_cgroups_version;
+    if ($fs_type eq 'cgroup2') {
+        $self->{cgroup_version} = 'cgroup2';
+        return $self->_config_cgroups;
+    }
+    if ($fs_type eq 'tmpfs' and %{_cgroup_v1_mounts()}) {
+        $self->{cgroup_version} = 'cgroup1';
+        return $self->_config_cgroups_v1;
+    }
+    LOGDIE "The filesystem mounted at $path is neither a cgroup v2 filesystem nor a cgroup v1 hierarchy";
+}
+
+sub cgroup_version { shift->{cgroup_version} }
 
 sub cgroup_control_path {
     my ($self, $control) = @_;
@@ -51,7 +71,9 @@ sub _recreate_lxc_cpuset_cpus {
 
     my $cpuset_path = $self->{cgroup_control_paths}{cpuset};
     my $available = $self->_cfg_optional('vm.lxc.cpuset.available');
-    my $fn = "$cpuset_path/cpuset.cpus.effective"; 
+    my $fn = ($self->{cgroup_version} eq 'cgroup2')
+        ? "$cpuset_path/cpuset.cpus.effective"
+        : "$cpuset_path/cpuset.cpus";
 
     unless (defined $available) {
         # Workaround for SLES not filling /sys/fs/cgroup/cpuset/lxc/cpuset.cpus correctly:
@@ -96,21 +118,7 @@ sub _config_cgroups {
 
     delete $self->{cgroup_control_paths};
 
-    my $lxc_conf_file = $self->_cfg("lxc.conf.file");
-    open (my $lxc_conf, "<", $lxc_conf_file) or die "Couldn't open $lxc_conf_file file: $!";
-   
-    my %conf;
-    my ($pattern);
-    while (<$lxc_conf>) {
-        chomp;
-        if ($_ =~ /^lxc.cgroup.pattern/) {
-            my ($key, $value) = split(/=/, $_);
-	    $value =~ s/ //g;
-            DEBUG "Load from lxc config: $key= $value";
-	    ($pattern) = $value =~ /(.*)?\//;
-        }
-    }
-    close $lxc_conf;
+    my $pattern = $self->_lxc_cgroup_pattern;
 
     if (! -d "$path/$pattern") { 
         mkdir("$path/$pattern") or die "Unable to create cgroup subcontrol $pattern: $!";
@@ -152,6 +160,70 @@ sub _config_cgroups {
     1;
 }
 
+# First component of lxc.cgroup.pattern in lxc.conf.file ("qvd" for the
+# "qvd/%n" shipped with QVD): the cgroup under which LXC creates the
+# containers.
+sub _lxc_cgroup_pattern {
+    my $self = shift;
+    my $lxc_conf_file = $self->_cfg("lxc.conf.file");
+    open (my $lxc_conf, "<", $lxc_conf_file) or die "Couldn't open $lxc_conf_file file: $!";
+
+    my ($pattern);
+    while (<$lxc_conf>) {
+        chomp;
+        if ($_ =~ /^lxc.cgroup.pattern/) {
+            my ($key, $value) = split(/=/, $_);
+	    $value =~ s/ //g;
+            DEBUG "Load from lxc config: $key= $value";
+	    ($pattern) = $value =~ /(.*)?\//;
+        }
+    }
+    close $lxc_conf;
+    $pattern;
+}
+
+# controller => mount point of every cgroup v1 hierarchy (/proc/mounts
+# lists the controllers of each one in its options; cpu and cpuacct
+# usually share "cpu,cpuacct").
+sub _cgroup_v1_mounts {
+    my %mnt;
+    open my $fh, '<', '/proc/mounts' or return \%mnt;
+    while (<$fh>) {
+        my (undef, $mount_point, $fs_type, $opts) = split;
+        next unless $fs_type eq 'cgroup';
+        $mnt{$_} //= $mount_point for split /,/, $opts;
+    }
+    close $fh;
+    \%mnt;
+}
+
+sub _config_cgroups_v1 {
+    my $self = shift;
+    my %path;
+
+    delete $self->{cgroup_control_paths};
+
+    my $pattern = $self->_lxc_cgroup_pattern;
+    my $mnt = _cgroup_v1_mounts();
+
+    for my $control (qw(memory cpu cpuset)) {
+        my $base = $mnt->{$control} // LOGDIE "Controller $control is not mounted as a cgroup v1 hierarchy";
+        my $path = "$base/$pattern";
+        # LXC creates the per container cgroups below this one; for cpuset,
+        # lxc copies cpuset.cpus/mems from the parent when they are empty
+        unless (-d $path or mkdir $path) {
+            LOGDIE "Unable to create cgroup $path: $!";
+        }
+        INFO "Controller $control (cgroup v1) at $path";
+        $path{$control} = $path;
+    }
+
+    $self->{cgroup_control_paths} = \%path;
+    $self->_load_lxc_cpuset_cpus;
+
+    1;
+}
+
 sub _load_lxc_cpuset_cpus {
     my $self = shift;
     my $path = $self->cgroup_control_path('cpuset');
@@ -162,7 +234,9 @@ sub _load_lxc_cpuset_cpus {
         my %cpu;
         my $custom_cpuset_range = $self->_cfg_optional("vm.lxc.cpuset.range");
 
-        my $fn = "$path/../cpuset.cpus.effective";
+        my $fn = ($self->{cgroup_version} eq 'cgroup2')
+            ? "$path/../cpuset.cpus.effective"
+            : "$path/../cpuset.effective_cpus";
         open my $fh, '<', $fn or LOGDIE "Unable to open file: $fn";
         my $available_cpuset_range = <$fh> // LOGDIE "Unable to read cpuset from file: $fn";
         close $fn;

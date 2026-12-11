@@ -16,6 +16,7 @@ use Linux::Proc::Mountinfo;
 use File::Spec;
 use Fcntl ();
 use Fcntl::Packer ();
+use IO::Interface::Simple;
 use Method::WeakCallback qw(weak_method_callback);
 use QVD::HKD::Helpers qw(mkpath);
 use QVD::HKD::VMHandler::LXC::FS;
@@ -64,8 +65,9 @@ use Class::StateMachine::Declarative
                                                        substates => [ allocating_home_fs      => { enter => '_allocate_home_fs' },
                                                                       configuring_dhcpd       => { enter => '_add_to_dhcpd' },
                                                                       configuring_usbip       => { enter => '_request_vhci_hub' },
-                                                                      creating_lxc            => { enter => '_create_lxc' },
                                                                       running_prestart_hook   => { enter => '_run_prestart_hook' },
+                                                                      creating_lxc            => { enter => '_create_lxc' },
+                                                                      dynamic_lxc             => { enter => '_dynamic_lxc' },
                                                                       setting_fw_rules        => { enter => '_set_fw_rules' },
                                                                       launching               => { enter => '_start_lxc' } ] },
 
@@ -180,6 +182,7 @@ use Class::StateMachine::Declarative
                                                            destroying_lxc         => { enter => '_destroy_lxc',
                                                                                        transitions => { _on_error => 'unmounting_filesystems'  } },
                                                            unmounting_filesystems => { enter => '_unmount_filesystems' },
+                                                           running_zombie_hook    => { enter => '_run_zombie_hook' },
                                                            unheavy                => { enter => '_heavy_up' },
                                                            configuring_dhcpd      => { enter => '_rm_from_dhcpd' },
                                                            configuring_usbip      => { enter => '_return_vhci_hub' },
@@ -254,7 +257,6 @@ sub _calculate_attrs {
 
     my $iface = $self->{iface} =
         $self->_cfg('internal.vm.network.device.prefix') . $self->{vm_id};
-        #$self->_cfg('internal.vm.network.device.prefix') . $self->{vm_id} . 'r' . int(rand 10000);
 
     DEBUG("attributes for VM $self->{vm_id}: "
           . join(', ', map($_ . '=' . ($self->{$_} // '<undef>'),
@@ -360,11 +362,15 @@ sub _create_lxc {
     my $qvd_lxc_autodev = $self->_cfg('command.qvd-lxc-autodev');
     my $lxc_network_type = $self->_cfg('vm.lxc.net.type');
 
-    my $memory = $self->{memory};
-    my $memory_limits = <<EOML;
-lxc.cgroup.memory.limit_in_bytes=${memory}M
-lxc.cgroup.memory.memsw.limit_in_bytes=${memory}M
-EOML
+    my $cgroup2 = ($self->{hypervisor}->cgroup_version eq 'cgroup2');
+    my $swap_accounting;
+    if ($cgroup2) {
+        my $memcg = $self->{hypervisor}->cgroup_control_path('memory');
+        $swap_accounting = -e "$memcg/memory.swap.max"
+            or WARN "$memcg/memory.swap.max not found (swap accounting disabled?): " .
+                    "the swap of container $self->{lxc_name} will not be limited";
+    }
+    my $memory_limits = _memory_limits($self->{memory}, $cgroup2, $swap_accounting);
 
     my $cpuset_size = $self->_cfg('vm.lxc.cpuset.size');
     my @cpus = $self->{hypervisor}->reserve_cpuset($cpuset_size);
@@ -380,14 +386,27 @@ EOML
 
     my $extra_lines;
 
+    if ( $self->_cfg('vm.network.firewall.nat.iface') ) {
+        my $br = IO::Interface::Simple->new($self->_cfg('vm.network.bridge'));
+        my $br_ip = $br->address;
+        $self->{gateway} = $br_ip;
+    }
+
     # LXC Network configs
     my $lxc_network_type = $self->_cfg('vm.lxc.net.type');
     my $lxc_network_type_options;
+
+    unless ($lxc_network_type eq "ipvlan") {
+        $extra_lines .= "lxc.net.0.hwaddr= " . $self->{mac} . "\n";
+    }
 
     if ($lxc_network_type eq "veth") {
         $lxc_network_type_options = "lxc.net.0.veth.pair=${iface}";
     } elsif ($lxc_network_type eq "macvlan") {
         $lxc_network_type_options = "lxc.net.0.macvlan.mode=bridge";
+    } elsif ($lxc_network_type eq "ipvlan") {
+        $lxc_network_type_options .= "lxc.net.0.ipvlan.mode=l2\n";
+        $lxc_network_type_options .= "lxc.net.0.ipvlan.isolation=bridge";
     }
 
     if (!$self->_cfg('vm.network.use_dhcp')) {
@@ -420,13 +439,17 @@ EOML
         lxc_utsname => $self->{name},
         lxc_network_type => $lxc_network_type,
         lxc_network_type_options => $lxc_network_type_options,
-        lxc_network_hwaddr => $self->{mac},
         lxc_network_link => $bridge,
         lxc_console => $console,
         lxc_rootfs => $self->{os_rootfs},
         lxc_mount_entry => $self->{home_fstab},
 	lxc_cgroup_cpuset_cpus => $cpuset_cpus,
 	memory_limits => $memory_limits,
+        # lxc.cgroup2.* keys only on unified cgroup2 hosts: the lxc 3.0 of
+        # Rocky 8 (cgroup v1) refuses to start with them
+        cgroup2 => $cgroup2,
+        # lxc.apparmor.profile only where the host kernel runs AppArmor
+        apparmor => _apparmor_enabled(),
         # This is the extras sub-hash
         extra => { lines => $extra_lines,
                    vhci => $vhci_mounts
@@ -437,6 +460,70 @@ EOML
     my $output = $mt->render_file($self->_cfg('vm.lxc.conf_template'),$args);
 
     print $cfg_fh $output;
+    close $cfg_fh;
+
+    $self->_on_done;
+}
+
+# Memory limit of the container, in MB. The lxc.cgroup.* (v1) keys are
+# the ones lxc 3.0 applies on cgroup v1 hosts (Rocky 8). On a unified
+# cgroup2 hierarchy lxc 4.x ignores them and only applies lxc.cgroup2.*
+# keys (issue #6193), and lxc >= 7 (qvd-lxc 7.0, Rocky 10 and Ubuntu
+# 24.04) refuses the whole config with "Unsupported config key", so there
+# only the lxc.cgroup2.* keys are written.
+# memsw.limit_in_bytes is memory + swap: being equal to the memory limit
+# it means "no swap at all", which in cgroup2 (where memory.swap.max
+# counts only swap) is memory.swap.max=0. Without swap accounting the
+# kernel has no memory.swap.max and lxc would abort writing it.
+sub _memory_limits {
+    my ($memory, $cgroup2, $swap_accounting) = @_;
+    if ($cgroup2) {
+        my $limits = "lxc.cgroup2.memory.max=${memory}M\n";
+        $limits .= "lxc.cgroup2.memory.swap.max=0\n" if $swap_accounting;
+        return $limits;
+    }
+    return <<EOML;
+lxc.cgroup.memory.limit_in_bytes=${memory}M
+lxc.cgroup.memory.memsw.limit_in_bytes=${memory}M
+EOML
+}
+
+# AppArmor is only enabled on Ubuntu hosts. The kernels of Rocky/RHEL do
+# not have it and their lxc is built without it, so an lxc.apparmor.*
+# key makes lxc-start reject the whole config ("Built without AppArmor
+# support") and the VM never starts.
+sub _apparmor_enabled {
+    open my $fh, '<', '/sys/module/apparmor/parameters/enabled' or return 0;
+    my $enabled = <$fh> // '';
+    return $enabled =~ /^Y/ ? 1 : 0;
+}
+
+sub _dynamic_lxc {
+    my $self = shift;
+    my $lxc_name = $self->{lxc_name};
+    my $lxc_root = $self->_cfg('path.run.lxc');
+    my $lxc_dir = "$lxc_root/$lxc_name";
+    my $qvd_lxc_conf_extra_dynamic = "$lxc_dir/dynamic_lxc";
+
+    my $fn = "$lxc_dir/config";
+    DEBUG "Writing extra lxc configuration to '$fn'";
+    open my $cfg_fh, '>>', $fn;
+    unless ($cfg_fh) {
+        ERROR "Unable to read file '$fn': $!";
+        return $self->_on_error;
+    }
+
+    my $lxc_extra_lines;
+    if ( -f $qvd_lxc_conf_extra_dynamic ) {
+        open(my $lxc_dynamic, '<', "$qvd_lxc_conf_extra_dynamic") or die "Unable to open file $qvd_lxc_conf_extra_dynamic: $!";
+        $lxc_extra_lines = join("", <$lxc_dynamic>);
+        close $lxc_dynamic;
+    }
+
+    print $cfg_fh <<EOC;
+$lxc_extra_lines
+EOC
+
     close $cfg_fh;
 
     $self->_on_done;
@@ -500,6 +587,9 @@ sub _kill_lxc {
         return $self->_on_error;
     }
 
+    return $self->_kill_lxc_v1("$cgroup_cpu_lxc/$self->{lxc_name}")
+        unless $self->{hypervisor}->cgroup_version eq 'cgroup2';
+
     my $fn = "$cgroup_cpu_lxc/$self->{lxc_name}/cgroup.kill";
     if (open my $fh, '>', $fn) {
 	INFO "Killing container $self->{lxc_name} ...";
@@ -511,6 +601,44 @@ sub _kill_lxc {
         INFO "Unable to open '$fn': $!, container $self->{lxc_name} does not exist yet!!";
     }   	    
     return $self->_on_done;
+}
+
+# cgroup v1 (Rocky 8, kernel 4.18) has no cgroup.kill (Linux >= 5.14):
+# SIGKILL every task of the container cgroup and its children and check
+# again after 2 seconds until it is empty (this was the v1 code of QVD
+# 4.2). Killing the container init tears down its whole PID namespace,
+# the retries catch anything forked meanwhile.
+sub _kill_lxc_v1 {
+    my ($self, $cgroup) = @_;
+    my @pids = _cgroup_tree_pids($cgroup);
+    unless (@pids) {
+        DEBUG "All processes killed";
+        delete $self->{killer_count};
+        return $self->_on_done;
+    }
+    if ($self->{killer_count}++ > $self->_cfg('internal.hkd.lxc.killer.retries')) {
+        WARN "Too many retries when killing container processes: @pids";
+        delete $self->{killer_count};
+        return $self->_on_error;
+    }
+    INFO "Killing container $self->{lxc_name} processes: @pids";
+    kill KILL => @pids;
+    $self->_call_after(2 => '_kill_lxc');
+}
+
+sub _cgroup_tree_pids {
+    my $dir = shift;
+    my @pids;
+    if (open my $fh, '<', "$dir/cgroup.procs") {
+        chomp(@pids = <$fh>);
+        close $fh;
+    }
+    if (opendir my $dh, $dir) {
+        push @pids, _cgroup_tree_pids("$dir/$_")
+            for grep { !/^\.\.?$/ and -d "$dir/$_" } readdir $dh;
+        closedir $dh;
+    }
+    @pids;
 }
 
 sub _release_cpuset {
@@ -525,9 +653,29 @@ sub _destroy_lxc {
     my $self = shift;
     my $lxc_name = $self->{lxc_name};
     my $lxc_dir = $self->_cfg('path.run.lxc'). "/$lxc_name";
-    unlink "$lxc_dir/config" or DEBUG "unable to unlink '$lxc_dir/config': $!";
+    unlink "$lxc_dir/config" if -e "$lxc_dir/config" or DEBUG "unable to unlink '$lxc_dir/config': $!";
+    unlink "$lxc_dir/dynamic_lxc" if -e "$lxc_dir/dynamic_lxc" or DEBUG "unable to unlink '$lxc_dir/dynamic_lxc': $!";
     rmdir $lxc_dir or DEBUG "unable to delete '$lxc_dir': $!";
+    # On cgroup2 lxc 4.x leaves the empty <pattern>/<name> cgroup behind
+    # when the container stops (issue #6193). Its processes were killed in
+    # killing_lxc, so it can be removed now (rmdir only removes empty
+    # cgroups; anything still running keeps it).
+    if ($self->{hypervisor}->cgroup_version eq 'cgroup2') {
+        my $cgroup = $self->{hypervisor}->cgroup_control_path('cpu');
+        _rmdir_cgroup_tree("$cgroup/$lxc_name") if defined $cgroup;
+    }
     $self->_on_done;
+}
+
+sub _rmdir_cgroup_tree {
+    my $dir = shift;
+    -d $dir or return;
+    if (opendir my $dh, $dir) {
+        _rmdir_cgroup_tree("$dir/$_")
+            for grep { !/^\.\.?$/ and -d "$dir/$_" } readdir $dh;
+        closedir $dh;
+    }
+    rmdir $dir or DEBUG "unable to remove cgroup '$dir': $!";
 }
 
 sub _unlink_iface {
@@ -645,13 +793,23 @@ sub _request_vhci_hub {
         if (my $vhci_handler = $self->{vhci_handler}) {
             ($self->{vhci_directory}, $self->{vhci_hub})= $vhci_handler->reserve_vhci_hub($self->{vm_id});
 
-            my $dm = QVD::HKD::VMHandler::LXC::DeviceMonitor->get_instance();
+            my $dm = QVD::HKD::VMHandler::LXC::DeviceMonitor->get_instance(
+                qvd_devicefs_path => $self->_cfg('path.storage.devicefs'),
+                lxc_path          => $self->_cfg('path.run.lxc'),
+            );
             $dm->add_vhci_to_vm_mapping( $self->{vhci_hub}, $self->{vm_id} );
         } else {
             WARN "No VHCI handler!";
         }
     };
-    ERROR $@ if ($@);
+    if ($@) {
+        # USB redirection is enabled on this node (the vhci handler only
+        # exists when vm.lxc.use_vhci_hubs is on), so failing to reserve a
+        # hub must abort the VM start instead of silently starting the VM
+        # without USB support
+        ERROR "Unable to reserve vhci hub for VM $self->{vm_id}: $@";
+        return $self->_on_error;
+    }
 
     $self->_on_done;
 }
@@ -663,7 +821,10 @@ sub _return_vhci_hub {
         if (my $vhci_handler = $self->{vhci_handler}) {
             $vhci_handler->release_vhci_hub($self->{vm_id});
 
-            my $dm = QVD::HKD::VMHandler::LXC::DeviceMonitor->get_instance();
+            my $dm = QVD::HKD::VMHandler::LXC::DeviceMonitor->get_instance(
+                qvd_devicefs_path => $self->_cfg('path.storage.devicefs'),
+                lxc_path          => $self->_cfg('path.run.lxc'),
+            );
             $dm->del_vhci_to_vm_mapping( $self->{vhci_hub} );
         } else {
             WARN "No VHCI handler!";

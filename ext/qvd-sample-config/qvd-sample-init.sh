@@ -50,12 +50,11 @@ fi
 mkdir -p /var/log/qvd/
 
 if [ ! -f /etc/qvd/server-private-key.pem -o ! -f /etc/qvd/server-certificate.pem ] ; then
-	openssl genrsa 1024 > /etc/qvd/server-private-key.pem
+	openssl genrsa 2048 > /etc/qvd/server-private-key.pem
 
 	cat >/etc/qvd/server-certificate.cnf <<SSL_CONF
-RANDFILE               = $ENV{HOME}/.rnd
 [ req ]
-default_bits           = 1024
+default_bits           = 2048
 default_keyfile        = /etc/qvd/server-private-key.pem
 distinguished_name     = req_distinguished_name
 attributes             = req_attributes
@@ -75,7 +74,7 @@ challengePassword      =
 
 SSL_CONF
 
-	openssl req -new -x509 -nodes -sha1 -days 60 -key /etc/qvd/server-private-key.pem -config /etc/qvd/server-certificate.cnf -out /etc/qvd/server-certificate.pem
+	openssl req -new -x509 -nodes -sha256 -days 60 -key /etc/qvd/server-private-key.pem -config /etc/qvd/server-certificate.cnf -out /etc/qvd/server-certificate.pem
 
 fi
 

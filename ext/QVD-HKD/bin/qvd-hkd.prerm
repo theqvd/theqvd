@@ -20,6 +20,11 @@ case "$1" in
     # been purged.
     service qvd-hkd stop 
     update-rc.d -f qvd-hkd remove > /dev/null
+    # qvd#6229: unload the AppArmor profile loaded by the postinst
+    if [ -x /sbin/apparmor_parser ] && [ -f /etc/apparmor.d/qvd-containers ] && \
+       [ -d /sys/kernel/security/apparmor ] ; then
+        apparmor_parser -R /etc/apparmor.d/qvd-containers 2>/dev/null || true
+    fi
 	
     # Remove diversion
     : dpkg-divert --package foo --remove --rename \

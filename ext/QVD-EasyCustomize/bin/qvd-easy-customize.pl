@@ -247,7 +247,7 @@ passwords won't be changed.
 
 =head1 AUTHOR
 
-Natalia Serrano <natalia.serrano@qindel.com>
+The QVD Team E<lt>qvd@qindel.comE<gt>
 
 =head1 LICENSE
 

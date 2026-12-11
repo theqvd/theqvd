@@ -10,7 +10,7 @@ if  ( defined $ENV{BUILD_NUMBER} ) {
 
 WriteMakefile(
     NAME          => 'QVD::StressTester',
-    AUTHOR        => 'QVD Team <qvd@qindel.es>',
+    AUTHOR        => 'The QVD Team <qvd@qindel.com>',
     VERSION	      => '3.5'.$SUF_VERSION ,
     ABSTRACT      => 'QVD::StressTester',
     EXE_FILES     => [ 'bin/qvd-stresstester.pl'],

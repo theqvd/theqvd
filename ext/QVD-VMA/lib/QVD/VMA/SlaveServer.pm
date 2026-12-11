@@ -50,7 +50,7 @@ BEGIN {
         $authentication_key = <$fh> // '';
         chomp $authentication_key;
         close $fh;
-        print STDERR "Read auth key $authentication_key\n";
+        print STDERR "Read auth key\n";
     } else {
         print STDERR "Unable to read slave auth key: $!";
     }
@@ -74,7 +74,7 @@ sub auth {
     my ($self, $headers) = @_;
     if (my ($credentials) = header_lookup($headers, 'Authorization')) {
         if (my ($request_key) = $credentials =~ /^Basic (.*)/) {
-            print STDERR "Client offers key $request_key\n";
+            print STDERR "Client offers a key\n";
             return 1 if $request_key eq $authentication_key;
         }
         print STDERR "Matching key not offered!\n";

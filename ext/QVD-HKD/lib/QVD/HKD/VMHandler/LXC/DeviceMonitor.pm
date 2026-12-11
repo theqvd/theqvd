@@ -15,6 +15,7 @@ use Carp;
 use QVD::Log;
 use Moo;
 use AnyEvent;
+use AnyEvent::Util;
 
 $| =  1;
 
@@ -28,7 +29,26 @@ use constant SELECT_TIMEOUT         => 1;
 
 
 has qvd_devicefs_path   => ( is => 'rw', default => '/var/lib/qvd/storage/devicefs' );
-has cgroup_devices_path => ( is => 'rw', default => sub { _find_cgroup_dir('devices') } );
+has lxc_path            => ( is => 'rw', default => '/var/run/qvd/lxc' );
+has cgroup_mode         => ( is => 'lazy' );
+has cgroup_devices_path => ( is => 'lazy' );
+
+# On a unified cgroup2 host (Rocky 9/10, Ubuntu; Rocky 8 is cgroup v1)
+# there is no "devices" cgroup controller at all: LXC applies
+# device filtering with an eBPF program (BPF_CGROUP_DEVICE) attached to
+# the container cgroup, which can be updated at runtime through
+# lxc-cgroup.  Only on a legacy/hybrid host does the v1 "devices"
+# hierarchy exist and get used by LXC.  Note that a stray v1 devices
+# mount may exist even on a unified host, so the decision must be made
+# on the hierarchy type, not on the presence of such a mount.
+sub _build_cgroup_mode {
+    return ( -f "/sys/fs/cgroup/cgroup.controllers" ) ? "cgroup2" : "cgroup1";
+}
+
+# Only used (and thus only required to exist) in cgroup1 mode
+sub _build_cgroup_devices_path {
+    return _find_cgroup_dir('devices');
+}
 
 
 sub get_instance {
@@ -44,7 +64,8 @@ sub BUILD {
 
     $self->{inotify}      = Linux::Inotify2->new();
 
-    $self->{inotify}->watch($self->qvd_devicefs_path, IN_MODIFY | IN_CREATE | IN_DELETE, $self->_make_callback( \&watch_devicefs_dir ) );
+    $self->{inotify}->watch($self->qvd_devicefs_path, IN_MODIFY | IN_CREATE | IN_DELETE, $self->_make_callback( \&watch_devicefs_dir ) )
+        or die "inotify watch on " . $self->qvd_devicefs_path . " failed: $!";
 
     opendir(my $dir, $self->qvd_devicefs_path) or die "opendir " . $self->qvd_devicefs_path . " failed: $!";
 
@@ -54,10 +75,15 @@ sub BUILD {
         next if ( $d eq "." || $d eq ".." );
 
         if ( -d $path ) {
-            DEBUG "Watching $d\n";
-            $self->{inotify}->watch($d, IN_MODIFY | IN_CREATE | IN_DELETE, $self->_make_callback( \&watch_vm_dir ) );
+            DEBUG "Watching $path\n";
+            # The watch must use the absolute path: a relative one is
+            # resolved against the current working directory and (silently)
+            # fails, leaving pre-existing VM directories unwatched after a
+            # HKD restart
+            $self->{inotify}->watch($path, IN_MODIFY | IN_CREATE | IN_DELETE, $self->_make_callback( \&watch_vm_dir ) )
+                or ERROR "inotify watch on $path failed: $!";
 
-            opendir(my $vm_dir, $self->qvd_devicefs_path . "/$d") or die "opendir " . $self->qvd_devicefs_path . " failed: $!";
+            opendir(my $vm_dir, $path) or die "opendir $path failed: $!";
 
             while(my $vd = readdir($vm_dir)) {
                 next if ( $vd eq "." || $vd eq "..");
@@ -113,8 +139,8 @@ sub process_netlink {
 sub _get_device_type {
     my ($subsystem, $major) = @_;
 
-    my $dev_type = "c";
-    
+    my $section = "c";
+
     open(my $fh, '<', "/proc/devices") or die "Can't open /proc/devices: $!";
 
     while(my $line = <$fh>) {
@@ -125,27 +151,32 @@ sub _get_device_type {
         next if ( $line eq "" );
 
         if ( $line =~ /^Character devices/) {
-            $dev_type = "c";
+            $section = "c";
             next;
         } elsif ( $line =~ /^Block devices/ ) {
-            $dev_type = "b";
+            $section = "b";
             next;
         }
 
         my ($num, $type) = split(/\s+/, $line);
 
         if ( $num == $major && $type eq $subsystem) {
-            DEBUG "Found device type $dev_type for subsystem $subsystem, major $major";
+            DEBUG "Found device type $section for subsystem $subsystem, major $major";
             close $fh;
-            return $dev_type;
+            return $section;
         }
 
     }
     close $fh;
 
-    # We didn't find anything -- odd. However there's no doubt there's a device of some sort.
-    ERROR "Failed to find device type for subsystem $subsystem, major $major";
-    return $dev_type;
+    # We didn't find anything -- odd. However there's no doubt there's a
+    # device of some sort. Default to "c" explicitly: $section cannot be
+    # used here because after a full scan it holds the last section seen
+    # ("b", as "Block devices" comes last in /proc/devices), which used to
+    # generate a wrong "b <major>:<minor>" rule for unlisted character
+    # devices such as usbmisc.
+    ERROR "Failed to find device type for subsystem $subsystem, major $major, assuming character device";
+    return "c";
 }
 
 
@@ -165,6 +196,11 @@ sub handle_new_device {
     my ($event, $path) = split(/@/, $event_str);
 
     return unless ($event eq "bind" || $event eq "unbind" || $event eq "add" || $event eq "remove");
+
+    # Only devices hanging from a vhci hub (USBIP) are our business.
+    # Without this filter every hotplug event of the host itself gets
+    # processed (and used to end up as a bogus rule for an empty VM id).
+    return unless ( defined $args->{DEVPATH} && $args->{DEVPATH} =~ m{^/devices/platform/vhci_hcd\.} );
 
     if ( !exists $args->{MAJOR} ) {
         DEBUG "No MAJOR, skipping";
@@ -193,6 +229,10 @@ sub handle_new_device {
     my $vm_id = $self->{vhci_to_vm}->{ $vhci };
     my $permission = "";
 
+    unless ( defined $vm_id ) {
+        WARN "No VM mapping for vhci hub '$vhci' (DEVPATH $args->{DEVPATH}), ignoring device event";
+        return;
+    }
 
     if ( $event eq "bind" || $event eq "add") {
         INFO "Connecting $args->{MAJOR}:$args->{MINOR} to VM $vm_id\n";
@@ -204,11 +244,50 @@ sub handle_new_device {
 
     my $dev_type = _get_device_type($driver, $args->{MAJOR});
 
-    $self->_set_device_permission_recursive( $self->cgroup_devices_path . "/lxc/qvd-$vm_id",
-                                             $permission,
-                                             $dev_type, $args->{MAJOR}, $args->{MINOR} );
+    if ( $self->cgroup_mode eq "cgroup2" ) {
+        $self->_set_device_permission_bpf( $vm_id, $permission,
+                                           $dev_type, $args->{MAJOR}, $args->{MINOR} );
+    }
+    else {
+        # "qvd/" is the lxc.cgroup.pattern ("qvd/%n") of the lxc.conf
+        # shipped with QVD-HKD
+        $self->_set_device_permission_recursive( $self->cgroup_devices_path . "/qvd/qvd-$vm_id",
+                                                 $permission,
+                                                 $dev_type, $args->{MAJOR}, $args->{MINOR} );
+    }
 
     DEBUG "Done.\n";
+}
+
+# On cgroup2 the device filter is an eBPF program managed by LXC and
+# attached to the container cgroup; LXC exposes runtime updates of it
+# through the emulated devices.allow/devices.deny keys of lxc-cgroup.
+# The rule applies to the whole container subtree, so no recursion into
+# child cgroups is needed.
+sub _set_device_permission_bpf {
+    my ($self, $vm_id, $permission, $dev_type, $major, $minor) = @_;
+
+    if ($permission !~ /^(allow|deny)$/) {
+        ERROR "Internal error: bad permission value";
+        return;
+    }
+
+    my $rule = "$dev_type $major:$minor rwm";
+    my @cmd  = ( 'lxc-cgroup', '-n', "qvd-$vm_id", '-P', $self->lxc_path,
+                 "devices.$permission", $rule );
+
+    DEBUG "Trying to set rule '$rule' via '@cmd'";
+
+    # run_cmd instead of system(): the HKD runs an AnyEvent loop whose
+    # child reaper can steal the exit status of synchronously spawned
+    # children, making system() report rc -1 for commands that worked
+    my $cv = run_cmd \@cmd;
+    $cv->cb( sub {
+        my $rc = shift->recv;
+        if ($rc) {
+            ERROR "Failed to set rule '$rule' for VM $vm_id via lxc-cgroup, rc: $rc";
+        }
+    });
 }
 
 sub _set_device_permission_recursive {
@@ -262,7 +341,8 @@ sub watch_devicefs_dir {
     _dump_inotify($e);
 
     if ( $e->IN_CREATE ) {
-        $self->{inotify}->watch($e->fullname, IN_MODIFY | IN_CREATE | IN_DELETE, $self->_make_callback( \&watch_vm_dir ) );
+        $self->{inotify}->watch($e->fullname, IN_MODIFY | IN_CREATE | IN_DELETE, $self->_make_callback( \&watch_vm_dir ) )
+            or ERROR "inotify watch on " . $e->fullname . " failed: $!";
     }
 }
 

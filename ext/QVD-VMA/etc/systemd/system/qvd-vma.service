@@ -1,0 +1,15 @@
+[Unit]
+Description=QVD VMA service
+After=syslog.target network.target
+
+[Service]
+Type=forking
+RuntimeDirectory=qvd
+RuntimeDirectoryMode=0755
+PIDFile=/run/qvd/vma.pid
+EnvironmentFile=-/etc/default/qvd-vma
+ExecStart=/usr/lib/qvd/bin/perl /usr/lib/qvd/bin/qvd-vma.pl start
+ExecStop=/usr/lib/qvd/bin/perl /usr/lib/qvd/bin/qvd-vma.pl stop
+
+[Install]
+WantedBy=default.target

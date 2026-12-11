@@ -1277,7 +1277,7 @@ my $FIELDS_TO_DBIX_FORMAT_MAPPER =
 
 my $VALUES_NORMALIZATOR = 
 	{
-    User => { name => \&normalize_name, 
+    User => { name => \&normalize_user_login,
 	      password => \&password_to_token },
 
     Administrator => { name => \&normalize_name,
@@ -2043,8 +2043,23 @@ sub normalize_name
 {
     my ($self,$login) = @_;
     $login =~ s/^\s*//; $login =~ s/\s*$//;
-    $login = lc($login)  
+    $login = lc($login)
 	unless cfg('model.user.login.case-sensitive');
+    $login;
+}
+
+# #3258: el login de un User se usa tal cual como nombre de usuario UNIX al
+# aprovisionar la VM (QVD::VMA, useradd). Nombres con espacios, que empiecen
+# por dígito, u otros caracteres no válidos se dan de alta sin problema desde
+# el WAT/API, pero luego el usuario no se puede conectar porque useradd
+# rechaza la creación en la VM. No aplica a Administrator/Tenant, que no se
+# aprovisionan como cuentas UNIX.
+sub normalize_user_login
+{
+    my ($self,$login) = @_;
+    $login = $self->normalize_name($login);
+    QVD::API::Exception->throw(code => 6330, object => 'name')
+	unless $login =~ /^[a-zA-Z_][a-zA-Z0-9_-]{0,31}$/;
     $login;
 }
 

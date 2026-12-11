@@ -5,14 +5,18 @@ use threads::shared;
 use Wx qw[:everything];
 use QVD::Config::Core;
 use QVD::Client::Proxy;
+use QVD::Client::SSO;
 use base qw(Wx::Frame);
 use strict;
 use QVD::Log;
 use Locale::gettext;
 use FindBin;
 use Encode;
-use POSIX qw(setlocale);
-use QVD::Client::USB qw/list_devices get_busid/;
+use DateTime::TimeZone::Local;
+use POSIX qw(setlocale strftime);
+use QVD::Client::USB qw/list_devices get_busid read_devid_from_bus/;
+use IO::Socket::UNIX;
+use IO::Select;
 
 use constant EVT_LIST_OF_VM_LOADED => Wx::NewEventType;
 use constant EVT_CONNECTION_ERROR  => Wx::NewEventType;
@@ -324,11 +328,30 @@ sub new {
     my $grid_sizer = Wx::GridSizer->new(1, 1, -5, 0);
     $ver_sizer->Add($grid_sizer, 1, wxALL|wxEXPAND, 20);
 
-    $self->{username} = Wx::TextCtrl->new($panel, -1, core_cfg('client.remember_username') ?  core_cfg('client.user.name') : "", wxDefaultPosition, wxDefaultSize);
+    $self->{ui_username} = ''; 
+    $self->{ui_password} = '';
+    $self->{sso_success} = 0;
+
+    # SSO opcional (client.sso.provider): si hay un proveedor instalado y devuelve
+    # credenciales, se rellenan y se bloquean los campos; si no, flujo normal.
+    if (my ($sso_username, $sso_password) = QVD::Client::SSO->credentials()) {
+        if ($sso_username && $sso_password) {
+            DEBUG "Got credentials from SSO provider, populating username and password fields.";
+            set_core_cfg('client.remember_username', 0);
+            set_core_cfg('client.remember_password', 0);
+            $self->{ui_username} = $sso_username;
+            $self->{ui_password} = $sso_password;
+            $self->{sso_success} = 1;
+        }
+    }
+
+    $self->{username} = Wx::TextCtrl->new($panel, -1, core_cfg('client.remember_username') ? core_cfg('client.user.name') : $self->{ui_username}, wxDefaultPosition, wxDefaultSize);
     $grid_sizer->Add($self->{username}, 0, wxALL|wxALIGN_CENTER_HORIZONTAL|wxEXPAND, 5);
 
-    $self->{password} = Wx::TextCtrl->new($panel, -1, core_cfg('client.remember_password') ?  core_cfg('client.user.password') : "", wxDefaultPosition, wxDefaultSize, wxTE_PASSWORD);
+    $self->{password} = Wx::TextCtrl->new($panel, -1, core_cfg('client.remember_password') ? core_cfg('client.user.password') : $self->{ui_password}, wxDefaultPosition, wxDefaultSize, wxTE_PASSWORD);
     $grid_sizer->Add($self->{password}, 0, wxALL|wxALIGN_CENTER_HORIZONTAL|wxEXPAND, 5);
+
+    ($self->{username}->Disable(), $self->{password}->Disable()) if $self->{sso_success};
 
     if (core_cfg('client.show.remember_password')) {
         $grid_sizer->Add(Wx::StaticText->new($panel, -1, $self->_t("Remember password")), 0, wxALL, 5);
@@ -381,7 +404,9 @@ sub new {
     $self->{progress_bar}->SetValue(0);
     $ver_sizer->Add($self->{progress_bar}, 0, wxEXPAND, 0);
 
-    $ver_sizer->Add( Wx::HyperlinkCtrl->new( $panel , -1, 'Qindel Group '.chr(169).' 2020','http://theqvd.com',wxDefaultPosition, wxDefaultSize, wxALIGN_CENTER_HORIZONTAL , ''), 0 , wxALIGN_CENTER_HORIZONTAL, 5 );
+    
+    my $current_year = strftime("%Y", localtime);
+    $ver_sizer->Add( Wx::HyperlinkCtrl->new( $panel , -1, 'Qindel Group '.chr(169).' '.$current_year,'http://theqvd.com',wxDefaultPosition, wxDefaultSize, wxALIGN_CENTER_HORIZONTAL , ''), 0 , wxALIGN_CENTER_HORIZONTAL, 5 );
 
     $self->SetTitle("QVD");
     my $icon = Wx::Icon->new();
@@ -420,11 +445,11 @@ sub new {
     $self->{timer} = Wx::Timer->new($self);
     $self->{proc} = undef;
     $self->{proc_pid} = undef;
+    $self->{usb_reattach_pid} = "";
     $self->{log} = "";
     $self->{shares} = [];
     $self->{usb_devices} = [];
     $self->{disconnected_usb_devices} = [];
-
 
     $self->load_share_list();
     $self->load_usb_devices() if defined($self->{usb_redirection});
@@ -552,6 +577,7 @@ sub OnClickConnect {
         fullscreen    => core_cfg('client.fullscreen'),
         extra_args    => core_cfg('client.nxagent.extra_args'),
         keyboard      => $self->DetectKeyboard,
+        timezone      => $self->DetectTimeZone,
         port          => $DEFAULT_PORT,
         ssl           => $USE_SSL,
         host          => core_cfg('client.force.host.name', 0) // core_cfg('client.host.name'),
@@ -650,9 +676,18 @@ sub OnTabChange {
     if ( $self->{tab_ctl}->GetPageText($event->GetOldSelection()) eq 'Settings' ){
         $self->SaveConfiguration();
         if ( $self->{worker_thread} && $self->{worker_thread}->is_running() ){
+            # #4950: OnTabChange corre en el hilo de la GUI (Wx despacha los
+            # eventos ahí). ->join() bloqueaba ese hilo hasta que el worker
+            # terminase su iteración actual de connect_to_vm(), que puede
+            # tardar (I/O de red) o incluso esperar una respuesta de la propia
+            # GUI (p. ej. diálogo de certificado) -> deadlock real, ventana
+            # congelada. Basta con señalizar la salida: RunWorkerThread ya
+            # comprueba %connect_info vacío y sale solo (threads->exit(0)), y
+            # el siguiente intento de conexión ya comprueba is_running() antes
+            # de crear un hilo nuevo (más abajo, sección "Start or notify
+            # worker thread").
             undef %connect_info ;
             cond_signal(%connect_info);
-            $self->{worker_thread}->join();
         }
     }
 
@@ -724,7 +759,8 @@ sub OnListOfVMLoaded {
             );
         $self->{timer}->Stop();
         $dialog->ShowModal();
-        $vm_id = $dialog->GetSelectionClientData();
+        my $sel_idx = $dialog->GetSelection();
+        $vm_id = $vm_data->[$sel_idx]{id};
         $self->{timer}->Start();
 
         cond_signal($vm_id);
@@ -753,16 +789,20 @@ sub OnConnectionStatusChanged {
         $self->start_file_sharing();
         $self->start_remote_mounts();
         $self->start_device_sharing();
-
+        if ($^O =~ /linux/ && core_cfg('client.usb.usbip.reattach_enable')) {
+            $self->restart_device_sharing()
+        }
         $self->_show_errors;
     } elsif ($status eq 'CLOSED') {
         $self->{timer}->Stop();
         $self->stop_device_sharing();
+        $self->stop_reattach_socket();
         $self->Destroy() if ( core_cfg('client.auto_connect',0) ); # We don't want to let the user do anything else if this was autoconnected session (don't let him change a config that won't be saved..)
         $self->{progress_bar}->SetValue(0);
         $self->{progress_bar}->SetRange(100);
         $self->EnableControls(1);
         $self->Show;
+        ($self->{username}->SetValue($self->{ui_username}), $self->{password}->SetValue($self->{ui_password})) if $self->{sso_success};
         (core_cfg('client.remember_username') && length core_cfg('client.user.name')) ? $self->{password}->SetFocus() : $self->{username}->SetFocus();
 
     }
@@ -1136,7 +1176,9 @@ sub OnExit {
         $self->{worker_thread}->join();
     }
 
-    $self->SaveConfiguration();
+    # auto-connected sessions get the credentials from the command line,
+    # they must not end up in the saved configuration
+    $self->SaveConfiguration() unless ( core_cfg('client.auto_connect',0) );
     if ( $self->{worker_thread} && $self->{worker_thread}->is_running() ){
         undef %connect_info ;
         cond_signal(%connect_info);
@@ -1146,12 +1188,32 @@ sub OnExit {
     $self->Destroy();
 }
 
+# Environment variables that must never be set from server-supplied data.
+# The QVD server is semi-trusted: a compromised or MITM'd server could push
+# these to gain code execution in the user's session (the client and the aux
+# it spawns run as the logged-in user, not root). Covers the dynamic linker
+# (LD_*/DYLD_*), glibc loader hooks (GCONV_PATH, NLSPATH, HOSTALIASES,
+# RESOLV_HOST_CONF, LOCALDOMAIN), Perl module loading (PERL5LIB, PERLLIB,
+# PERL5OPT, PERL_DL_NONLAZY), shell startup hooks (BASH_ENV, ENV) and
+# word-splitting (IFS, PATH).
+my %ENV_BLOCKLIST = map { $_ => 1 } qw(
+    LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT LD_DEBUG
+    DYLD_INSERT_LIBRARIES DYLD_LIBRARY_PATH DYLD_FRAMEWORK_PATH
+    GCONV_PATH NLSPATH HOSTALIASES RESOLV_HOST_CONF LOCALDOMAIN
+    PERL5LIB PERLLIB PERL5OPT PERL_DL_NONLAZY
+    BASH_ENV ENV PATH IFS
+);
+
 sub OnSetEnvironment {
     my ($self, $event) = @_;
     my $args = $event->GetData();
     DEBUG "Setting environment: start";
 
     foreach my $k (keys %$args) {
+        if ($ENV_BLOCKLIST{$k}) {
+            WARN "Server attempted to set blocked environment variable '$k' — ignored";
+            next;
+        }
         DEBUG("Setting environment var '$k' to '" . $args->{$k} . "' in main thread");
         $ENV{$k} = $args->{$k};
     }
@@ -1353,9 +1415,30 @@ sub DetectKeyboard {
 
         ## these may be comma-separated values, pick the first element
         ($layout, $variant) = map { (split /,/)[0] // '' } $layout, $variant;
-        DEBUG "Detected layout: $model/$layout";
+        INFO "Detected layout: $model/$layout";
         return "$model/$layout";
     }
+}
+
+sub DetectTimeZone {
+
+    my $fallback = core_cfg('client.timezone.fallback', 0) // 'UTC';
+
+    my $name = eval {
+        my $tz = DateTime::TimeZone::Local->TimeZone();
+        my $n  = $tz->name;
+        die "invalid name: $n\n" unless $tz->is_valid_name($n);
+        $n;
+    };
+
+    if (defined $name) {
+        INFO "Local timezone name: $name\n";
+        return $name;
+    }
+
+    chomp(my $err = $@ || 'unknown error');
+    WARN "Could not detect a valid local timezone ($err); falling back to '$fallback'\n";
+    return $fallback;
 }
 
 sub EnableControls {
@@ -1528,20 +1611,11 @@ sub start_file_sharing {
     }
 }
 
-sub start_device_sharing {
-    my ($self) = @_;
+sub load_device_sharing {
+    my ($self, @busids) =@_;
 
-    if (core_cfg('client.slave.enable') && core_cfg('client.usb.enable')) {
-
-        INFO "USBIP sharing starting";
-        use QVD::Client::SlaveClient;
-        my @devs = map { $_ } split(/,/, core_cfg('client.usb.share_list'));
-        foreach my $devid (@devs) {
-            my $busid = get_busid($devid);
-            unless ($busid){
-                DEBUG "Can't find busid for device $devid";
-                next;
-            }
+    foreach my $busid (@busids) {
+            my $devid = ($busid =~ /^TCP:/i) ? $busid : read_devid_from_bus($busid);
             for my $conn_attempt (0..10) {
                 local $@;
                 my $client = QVD::Client::SlaveClient->new();
@@ -1583,27 +1657,186 @@ sub start_device_sharing {
                         DEBUG("Device sharing started for dev: $devid connected at bus: $busid");
                     }
                 last;
+           }
+    }
+}
+
+sub _run_usbip_capture {
+    my (@cmd) = @_;
+    # Fork + exec (no shell involved, so no command injection via @cmd), but
+    # redirect the child's STDERR to STDOUT first so combined output is
+    # captured, same as the qx($cmd 2>&1) this replaces.
+    my $pid = open(my $fh, '-|');
+    defined $pid or return (undef, "Cannot fork: $!");
+    unless ($pid) {
+        open STDERR, '>&', \*STDOUT or exit 255;
+        exec { $cmd[0] } @cmd or exit 255;
+    }
+    my $out = do { local $/; <$fh> };
+    close $fh;
+    return ($? >> 8, $out);
+}
+
+sub unload_device_sharing {
+    my ($self, $busid) = @_;
+
+    if (core_cfg('client.slave.enable') && core_cfg('client.usb.enable') && try_load_usbip ) {
+        my $command_usbip = core_cfg('client.slave.command.qvd-client-slaveclient-usbip');
+
+        if ($busid =~ /^TCP:([^:]+):(\d+)/i) {
+            my ($host, $port) = ($1, $2);
+            my ($exit, $usbip_out) = _run_usbip_capture($command_usbip, 'disconnect_remote', $host, $port);
+            unless (defined $exit) {
+                ERROR "Cannot run $command_usbip: $usbip_out";
+                return;
             }
+
+            if ($exit == 0) {
+                DEBUG "Relay for remote device $busid was successfully stopped";
+            }
+            else {
+                ERROR "Failed to stop relay for remote device $busid: $usbip_out";
+            }
+            return;
         }
+
+        my ($exit, $usbip_out) = _run_usbip_capture($command_usbip, 'unbind', $busid);
+        unless (defined $exit) {
+            ERROR "Cannot run $command_usbip: $usbip_out";
+            return;
+        }
+
+        if ($exit == 0) {
+            DEBUG "Device with busid: $busid was successfully unbound from usbip driver";
+        }
+        elsif ($usbip_out =~ /has no driver/i) {
+            WARN "Device $busid is not binded to usbip-host driver";
+        }
+        else {
+            ERROR "Failed to unbind device with busid $busid: $usbip_out";
+        }
+    }
+}
+
+sub restart_device_sharing {
+    my ($self) = @_;
+    my $socket_file = core_cfg('client.usb.usbip.reattach_socket_path');
+    my @busids;
+    my $perms = 0200;
+
+    unlink $socket_file if -S $socket_file;
+
+    my $pid = fork();
+    $self->{usb_reattach_pid} = $pid if $pid;
+
+    if (!defined $pid) {
+        ERROR "Can't fork in usb restart_device_sharing: $!";
+        return;
+    }
+
+    if ($pid == 0) {
+        my $socket = IO::Socket::UNIX->new(
+           Type    => SOCK_STREAM,
+           Local   => $socket_file,
+           Listen  => 1,
+        ) or ERROR "Can't create socket service to restart sharing device (see client.usb.usbip.reattach_socket_path): $!";
+
+        if ($socket) {
+            DEBUG "The USB/IP restart device socket is listening on $socket_file...\n";
+            chmod $perms, $socket_file or ERROR "Cannot chmod socket file: $!";
+
+            my $sel = IO::Select->new($socket);
+            my $ppid = getppid();
+
+            while (kill(0, $ppid)) {
+                  if ($sel->can_read(1)) {
+                      if(my $usb_device = $socket->accept()) {
+                         my $busid = <$usb_device>;
+                         $busid =~ s/\s+//g;
+
+                         DEBUG "Received request to reconnect the usb device with busid: $busid";
+
+                         if ($busid =~ /^\d+-\d+$/ || $busid =~ /^TCP:[^:]+:\d+(?::\S+)?$/i) {
+                             $busids[0] = "$busid";
+
+                             # We need to unload first if the device is already shared, if not, nothing happens.
+                             $self->unload_device_sharing($busid);
+
+                             # Then load it again
+                             $self->load_device_sharing(@busids);
+                             close $usb_device;
+
+                         } else {
+                            DEBUG "Invalid busid: $busid (it should match /^\d+-\d+$/ or TCP:host:port[:busid]), no device was restarted.";
+                         }
+                      }
+                  }
+            }
+            DEBUG "QVD Client pid: $ppid is gone. Closing the USB/IP restart device socket and exiting.";
+            unlink $socket_file;
+            exit (0);
+        }
+    }
+}
+
+sub stop_reattach_socket {
+    my ($self) = @_;
+    my $pid = $self->{usb_reattach_pid};
+    my $socket_file = core_cfg('client.usb.usbip.reattach_socket_path');
+
+    if($pid) {
+       DEBUG "Terminating Reattach USB socket service with pid $pid.";
+       kill 'TERM', $pid;
+       waitpid($pid, 0);
+       $self->{usb_reattach_pid} = "";
+       unlink $socket_file;
+    }
+}
+
+sub start_device_sharing {
+    my ($self) = @_;
+
+    if (core_cfg('client.slave.enable') && core_cfg('client.usb.enable')) {
+        INFO "USBIP sharing starting";
+        use QVD::Client::SlaveClient;
+        my @devs = map { $_ } split(/,/, core_cfg('client.usb.share_list'));
+        my @busids = ();
+        foreach my $devid (@devs) {
+            my $busid = get_busid($devid);
+            unless ($busid) {
+                DEBUG "Can't find busid for device $devid";
+                next;
+            }
+            push @busids, $busid;
+        }
+        my $remote_host = core_cfg('client.usb.remote_host', '');
+        my $remote_port = core_cfg('client.usb.remote_port', 3240);
+        my @devid_share_list = map { $_ } split(/,/, core_cfg('client.usb.devid_share_list'));
+        foreach my $busid (@devid_share_list) {
+            $busid =~ s/^\s+|\s+$//g;
+            next unless length $busid;
+            if ($remote_host ne '') {
+                DEBUG "usbip sharing adding remote device $busid via $remote_host:$remote_port";
+                push @busids, "TCP:$remote_host:$remote_port:$busid";
+                next;
+            }
+            my $devid = read_devid_from_bus($busid);
+            unless ($devid) {
+                DEBUG "Can't find devid for device $busid";
+                next;
+            }
+            DEBUG "usbip sharing adding busid $busid with devid $devid";
+            push @busids, $busid;
+        }
+	$self->load_device_sharing(@busids);
     }
 }
 
 sub stop_device_sharing {
     my ($self) = @_;
-
-    if (core_cfg('client.slave.enable') && core_cfg('client.usb.enable') && try_load_usbip ) {
-
-        my $command_usbip = core_cfg('client.slave.command.qvd-client-slaveclient-usbip');
-
-        INFO "USBIP sharing stopping";
-        while ( my $busid = shift @{$self->{usbip_shared_buses}}) {
-            if ( system($command_usbip,'unbind',$busid) ){
-              ERROR "Can't unbind $busid";
-            }else{
-              DEBUG "Device with busid: $busid was successfully unbound from usbip driver";
-            }
-        }
-
+    INFO "USBIP sharing stopping";
+    while ( my $busid = shift @{$self->{usbip_shared_buses}}) {
+        $self->unload_device_sharing($busid);   
     }
 }
 

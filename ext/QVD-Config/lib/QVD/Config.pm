@@ -7,6 +7,7 @@ use strict;
 
 use Config::Properties;
 use QVD::Config::Core qw(core_cfg core_cfg_keys);
+use QVD::Config::Crypto qw(decrypt_value is_encrypted is_sensitive_key);
 use QVD::Log;
 
 use Exporter qw(import);
@@ -23,6 +24,15 @@ sub reload {
 	require QVD::DB::Simple;
 		$cfg = { map { $_->key => $_->value } QVD::DB::Simple::rs('Config')->search({tenant_id => -1}) };
     }
+}
+
+# Issue #16: evita volcar valores sensibles en claro en los logs TRACE de
+# resolucion de configuracion.
+sub _redact
+{
+    my ($key, $value) = @_;
+    return $value unless is_sensitive_key($key);
+    return '<redacted>';
 }
 
 sub cfg {
@@ -48,27 +58,35 @@ sub cfg {
             $USE_DB or LOGDIE "Can't read per tenant configuration when DB access is disabled";
             my $row = QVD::DB::Simple::rs('Config')->search({tenant_id => $tenant, key => $key})->first;
             $value = $row->value if defined $row;
-            TRACE "obtained value '$value' for key '$key' tenant_id '$tenant' obtained from database" if defined $value;
+            TRACE "obtained value '" . _redact($key, $value) . "' for key '$key' tenant_id '$tenant' obtained from database" if defined $value;
         }
 
         # If not found in the DB, get it from the ones cached in memory
         unless (defined $value) {
             $cfg || reload;
             $value = $cfg->{$key};
-            TRACE "obtained value '$value' for key '$key' obtained from memory cache" if defined $value;
+            TRACE "obtained value '" . _redact($key, $value) . "' for key '$key' obtained from memory cache" if defined $value;
         }
     }
 
     # Finally try to get it from the default values
     unless (defined $value) {
         $value = core_cfg($key, 0);
-        TRACE "obtained value '$value' for key '$key' obtained from the default values" if defined $value;
+        TRACE "obtained value '" . _redact($key, $value) . "' for key '$key' obtained from the default values" if defined $value;
+    }
+
+    # Issue #16: descifrado transparente de valores cifrados con el prefijo
+    # {QVDENC1}. Se hace antes de la sustitucion de tokens ${...} porque esa
+    # sustitucion es para valores en claro compuestos por el administrador,
+    # no para blobs cifrados opacos.
+    if (defined $value && is_encrypted($value)) {
+        $value = decrypt_value($value);
     }
 
     # Substitute any reference to another token in the configuration value
     if (defined $value) {
         $value =~ s/\$\{(.*?)\}/cfg($1, $tenant)/ge;
-        TRACE sprintf "after dereferencing, value is '%s'", $value//'<undef>';
+        TRACE sprintf "after dereferencing, value is '%s'", _redact($key, $value)//'<undef>';
     }
     elsif ($mandatory) {
         # Raise an error if token is mandatory and not defined
@@ -230,11 +248,7 @@ makes...
 
 =head1 AUTHORS
 
-Francisco Trapero Cerezo (ftrapero@qindel.com)
-
-Hugo Cornejo (hcornejo at qindel.com)
-
-Salvador FandiE<ntilde>o (sfandino@yahoo.com)
+The QVD Team E<lt>qvd@qindel.comE<gt>
 
 =head1 COPYRIGHT
 

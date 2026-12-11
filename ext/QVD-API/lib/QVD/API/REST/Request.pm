@@ -660,8 +660,16 @@ sub set_related_views_in_request
 sub set_pagination_in_request
 {
     my $self = shift;
-    $self->modifiers->{page} = $self->json_wrapper->offset // 1; 
-    $self->modifiers->{rows}  = $self->json_wrapper->block // 10000; 
+    my $offset = $self->json_wrapper->offset // 1;
+    my $block = $self->json_wrapper->block // 10000;
+
+    QVD::API::Exception->throw(code => 6310, object => 'offset')
+        unless $offset =~ /^[1-9][0-9]*$/;
+    QVD::API::Exception->throw(code => 6310, object => 'block')
+        unless $block =~ /^[1-9][0-9]*$/;
+
+    $self->modifiers->{page} = $offset;
+    $self->modifiers->{rows} = $block;
 }
 
 ############################################

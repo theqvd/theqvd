@@ -5,15 +5,16 @@ use ExtUtils::MakeMaker;
 # the contents of the Makefile that is written.
 WriteMakefile(
     NAME              => 'QVD::UP',
-    AUTHOR            => 'QVD Team <qvd@qindel.es>',
+    AUTHOR            => 'The QVD Team <qvd@qindel.com>',
     VERSION	          => '4.0'.$ENV{BUILD_NUMBER},
     ABSTRACT          => 'QVD::UP',
     EXE_FILES         => [
         'bin/qvd-up-api.debrc.pl',
         'bin/qvd-up-api.initrc.pl',
-        'bin/qvd-up-api.pl' ,
-        'bin/system/qvd-up-api.service'
+        'bin/qvd-up-api.pl'
     ],
+    # #6104: qvd-up-api.service se elimina (ver bin/system/) — deja de ser un
+    # servicio systemd propio, se monta bajo /up en el proceso de qvd-api.pl.
     PREREQ_PM         => {
         'HTTP::BrowserDetect' => 0,
         'Mojo::ByteStream' => 0,

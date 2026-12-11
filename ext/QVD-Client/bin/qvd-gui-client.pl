@@ -100,7 +100,7 @@ $SIG{__DIE__} = sub {
 };
 
 INFO "Parsing options";
-my ($opt_host, $opt_port, $opt_vm_id, $opt_username, $opt_password, $opt_token, $opt_ssl, @opt_config_files);
+my ($opt_host, $opt_port, $opt_vm_id, $opt_username, $opt_password, $opt_token, $opt_token_file, $opt_ssl, @opt_config_files);
 my ($help);
 
 GetOptions(
@@ -110,6 +110,7 @@ GetOptions(
     "username=s"  => \$opt_username,
     "password=s"  => \$opt_password,
     "token=s"     => \$opt_token,
+    "token-file=s" => \$opt_token_file,
     "ssl!"        => \$opt_ssl,
     "help"        => \$help,
     "config=s"    => \@opt_config_files
@@ -124,6 +125,7 @@ QVD graphical client
 --username         Login username
 --password         Login password
 --token            Login bearer token (used instead of password)
+--token-file       Read the login bearer token from this file ('-' for stdin)
 --host             Server to connect to
 --port             Port QVD is running on
 --file             Open file in VM
@@ -160,6 +162,18 @@ for $ARGV (@ARGV) {
     }
 }
 
+if ( defined $opt_token_file and !defined $opt_token ) {
+    my $fh;
+    if ( $opt_token_file eq '-' ) {
+        $fh = \*STDIN;
+    } else {
+        open($fh, '<', $opt_token_file) or die "Can't open token file '$opt_token_file': $!";
+    }
+    $opt_token = <$fh>;
+    defined $opt_token or die "No token found in '$opt_token_file'";
+    $opt_token =~ s/[\r\n]+\z//;
+}
+
 set_if_arg("client.host.name", $opt_host);
 set_if_arg("client.host.port", $opt_port);
 set_if_arg("client.user.name", $opt_username);
@@ -191,7 +205,7 @@ sub set_if_arg {
     if ( defined $value ) {
         chomp $value;
 
-        INFO "Changing setting '$setting' to value '$value' from command line argument";
+        INFO "Changing setting '$setting' to value '" . ($setting =~ /token|password/ ? '***' : $value) . "' from command line argument";
         set_core_cfg($setting, $value);
     }
 }

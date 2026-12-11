@@ -13,6 +13,7 @@ use DBI;
 my $db_name   = core_cfg('database.name');
 my $db_user   = core_cfg('database.user');
 my $db_host   = core_cfg('database.host');
+my $db_port   = core_cfg('database.port');
 my $db_passwd = core_cfg('database.password');
 
 require Exporter;
@@ -20,7 +21,7 @@ our @ISA = qw(Exporter);
 our @EXPORT = qw(qvd_db_upgrade qvd_upgrade_db_data qvd_version_upgrade_available);
 
 sub _dbi_connect {
-    DBI->connect("dbi:Pg:dbname=$db_name;host=$db_host",
+    DBI->connect("dbi:Pg:dbname=$db_name;host=$db_host;port=$db_port",
                  $db_user, $db_passwd,
                  { RaiseError => 1,
                    AutoCommit => 0 });

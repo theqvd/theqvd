@@ -17,6 +17,7 @@ use File::Copy qw(copy move);
 use Mojo::IOLoop::ForkCall;
 use Mojo::Log;
 use Mojo::ByteStream 'b';
+use Mojo::Util 'url_escape';
 use Deep::Encode;
 use File::Copy qw(copy move);
 use QVD::Config;
@@ -68,6 +69,21 @@ helper (update_session => \&update_session);
 
 helper (report_di_problem_in_log => \&report_di_problem_in_log);
 
+# Issue #4073: comprobacion de ACL reutilizable para las rutas ad-hoc de
+# gestion de DI, que se registran directamente en Mojolicious::Lite sin
+# pasar por el dispatcher generico de QVD::API::Action (que ya comprueba
+# ACLs). El hook 'under' de grupo solo exige autenticacion, no autorizacion
+# especifica - por eso cada handler debe llamar a esto explicitamente.
+helper (require_acl => \&require_acl);
+
+sub require_acl {
+    my ($controller, @acl_res) = @_;
+    my $admin = $controller->qvd_admin4_api->administrator;
+    QVD::API::Exception->new(code => 4210)->throw
+        unless $admin && $admin->re_is_allowed_to(@acl_res);
+    return 1;
+}
+
 # Download and publish an image from a url
 helper (download_image_from_url => \&download_image_from_url);
 
@@ -88,6 +104,9 @@ $ENV{MOJO_TMPDIR} = app->qvd_admin4_api->_cfg('path.storage.images');
 my $api_url = app->qvd_admin4_api->_cfg('api.url');
 my $cert_path = app->qvd_admin4_api->_cfg('path.api.ssl.cert');
 my $key_path = app->qvd_admin4_api->_cfg('path.api.ssl.key');
+# url_escape: the cipher list is interpolated into the hypnotoad listen URL
+# query string, so a WAT-edited value with &, # ... could break URL parsing.
+my $ciphers = url_escape(app->qvd_admin4_api->_cfg('api.options.SSL_cipher_list'));
 my $pid_file = app->qvd_admin4_api->_cfg('path.api.pid_file');
 my $path_run = app->qvd_admin4_api->_cfg('path.run');
 # We suppose here pid_file resides in /var/run/qvd ...
@@ -98,7 +117,9 @@ die "Private key $key_path file does not exist" unless (-e $key_path);
 
 app->config(
     hypnotoad => {
-        listen => ["$api_url?cert=${cert_path}&key=${key_path}"],
+        # Restrict ciphers (api.options.SSL_cipher_list): without it,
+        # IO::Socket::SSL's default cipher list enables 3DES (SWEET32)
+        listen => ["$api_url?cert=${cert_path}&key=${key_path}&ciphers=${ciphers}"],
         accepts => 1000,
         clients => 1000,
         workers => 4,
@@ -113,6 +134,13 @@ app->static->paths->[0] = $wat_path;
 get '/' => sub {
     shift->reply->static('index.html');
 };
+
+# Consolidación de puertos (#6104): la API del Portal de Usuario deja de
+# tener su propio hypnotoad en el puerto 4433 y se monta bajo /up en este
+# mismo proceso/puerto 443. Mojolicious::Plugin::Mount solo lee la primera
+# clave de un hash recibido de una vez (bug verificado en la versión
+# instalada), así que va en su propia llamada al plugin.
+plugin Mount => { '/up' => '/usr/lib/qvd/bin/qvd-up-api.pl' };
 
 app->hook(after_render => sub {
     my ($c, $output, $format) = @_;
@@ -135,14 +163,23 @@ package MojoX::Session::Transport::WAT
 
     sub get {
         my ($self) = @_;
-    
-        my $sid = $self->tx->req->params->param('sid');
-        
+
+        # #3227: prefer the cookie over the URL/body "sid" param. A session
+        # id in the URL ends up in browser history, access logs, and proxy
+        # logs/Referer headers — the cookie doesn't. The query-string param
+        # is still needed as a fallback for cases where no cookie is sent
+        # (cross-origin WAT deployments, see Wat.C.crossOrigin in
+        # wat/lib/actions/actions.js and wat/lib/session/config.js; and the
+        # noVNC WebSocket proxy handshake in
+        # wat/lib/interface/interface-noVNC.js), so it's not removed, only
+        # de-prioritized.
+        my $cookie = (grep { $_->name eq "sid" } @{$self->tx->req->cookies})[0];
+        my $sid = defined($cookie) ? $cookie->value : undef;
+
         unless (defined($sid)) {
-            my $cookie = (grep { $_->name eq "sid" } @{$self->tx->req->cookies})[0];
-            $sid = $cookie->value if defined($cookie);
+            $sid = $self->tx->req->params->param('sid');
         }
-    
+
         return $sid;
     }
     
@@ -499,7 +536,8 @@ sub api_logout {
 
 sub generate_di {
     my $c = shift;
-    
+    $c->require_acl(qr/^di\.create\.generation$/);
+
     # Get JSON
     my $json = $c->get_input_json;
     
@@ -555,6 +593,7 @@ sub generate_di {
 
 sub copy_image_from_staging {
     my $c = shift;
+    $c->require_acl(qr/^di\.create\.$/);
     $c->inactivity_timeout(3000);
     $c->app->log->debug("Staging WebSocket opened");
     
@@ -636,8 +675,9 @@ sub copy_image_from_staging {
 };
 
 sub upload_image_from_local {
-    
+
     my $c = shift;
+    $c->require_acl(qr/^di\.create\.$/);
     $c->inactivity_timeout(30000);
     my $response;
     
@@ -685,6 +725,7 @@ sub upload_image_from_local {
 
 sub register_docker_image {
     my $controller = shift;
+    $controller->require_acl(qr/^di\.create\.$/);
     $controller->inactivity_timeout(30000);
     my $json = $controller->get_input_json;
     
@@ -703,6 +744,7 @@ sub register_docker_image {
 
 sub download_image_from_url_request {
     my $controller = shift;
+    $controller->require_acl(qr/^di\.create\.$/);
     $controller->inactivity_timeout(30000);
     my $json = $controller->get_input_json;
     
@@ -862,6 +904,7 @@ sub update_di_status {
 
 sub publish_disk_image_request {
     my $controller = shift;
+    $controller->require_acl(qr/^di\.update\.publish$/);
     my $json = $controller->get_input_json;
     
     # Check provided id corresponds to a valid DI

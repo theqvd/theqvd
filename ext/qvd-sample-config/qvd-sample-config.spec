@@ -1,10 +1,11 @@
 Name:           qvd-sample-config
 Version:        3.1.0
-Release:        %{_svn_rev}
+Release:        1
 Summary:        QVD Default config
 License:        unknown
 Group:          Development/Libraries
-URL:            http://svn.int.qindel.com/repos/main/projects/qindel/QVD/src/trunk/ext/qvd-sample-config
+URL:            https://theqvd.com
+Source0:        %{name}-%{version}.tar.gz
 BuildRoot:      %{_tmppath}/%{name}-%{version}-%{release}-root-%(%{__id_u} -n)
 BuildArch:      noarch
 BuildRequires:  qvd-common-libs
@@ -19,9 +20,7 @@ Vendor:         QVD Team
 QVD default config
 
 %prep
-mkdir -p $RPM_BUILD_DIR
-cd $RPM_BUILD_DIR
-svn co -r %{_svn_rev} http://svn.int.qindel.com/repos/main/projects/qindel/QVD/src/trunk/ext/qvd-sample-config
+%setup -q
 
 
 
@@ -29,7 +28,6 @@ svn co -r %{_svn_rev} http://svn.int.qindel.com/repos/main/projects/qindel/QVD/s
 
 %install
 
-cd $RPM_BUILD_DIR/qvd-sample-config
 rm -rf $RPM_BUILD_ROOT
 
 mkdir -p "$RPM_BUILD_ROOT/etc/qvd"

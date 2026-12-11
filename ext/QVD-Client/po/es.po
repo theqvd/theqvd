@@ -5,7 +5,7 @@
 # Traducciones al español para el paquete PACKAGE.
 # Copyright (C) 2014 THE PACKAGE'S COPYRIGHT HOLDER
 # This file is distributed under the same license as the PACKAGE package.
-# Qindel <vadim@qindel.com>, 2014.
+# The QVD Team <qvd@qindel.com>, 2014.
 #
 msgid ""
 msgstr ""
@@ -13,7 +13,7 @@ msgstr ""
 "Report-Msgid-Bugs-To: \n"
 "POT-Creation-Date: 2019-08-26 08:31+0200\n"
 "PO-Revision-Date: 2019-08-26 08:32+0200\n"
-"Last-Translator: Vadim Troshchinskiy <vadim@qindel.es>\n"
+"Last-Translator: The QVD Team <qvd@qindel.com>\n"
 "Language-Team: QVD Team <qvd@qindel.com>\n"
 "Language: es\n"
 "MIME-Version: 1.0\n"

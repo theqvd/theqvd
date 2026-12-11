@@ -1,5 +1,5 @@
 .\"                                      Hey, EMACS: -*- nroff -*-
-.\" (C) Copyright 2015 unknown <nicolas.arenas@gmail.com>,
+.\" (C) Copyright 2015 The QVD Team <qvd@qindel.com>,
 .\"
 .\" First parameter, NAME, should be all caps
 .\" Second parameter, SECTION, should be 1-8, maybe w/ subsection

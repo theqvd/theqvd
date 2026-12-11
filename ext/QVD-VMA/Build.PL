@@ -11,6 +11,10 @@ if ( -f '/etc/debian_version' ) {
 }
 else {
     $vma_dst = '/etc/sysconfig';
+    my $output = `sed 's|/etc/default/qvd-vma|/etc/sysconfig/qvd-vma|' etc/systemd/system/qvd-vma.service`;
+    open my $fh, '>', 'etc/systemd/system/qvd-vma.service' or die $!;
+    print $fh $output;
+    close $fh;
 }
 
 
@@ -46,11 +50,12 @@ my $build = Module::Build->new(
         'Linux::USBIP' => 0,
     },
     etc_files=> {
-        "etc/vma_defaults.conf"         => "$vma_dst/qvd-vma",
-        "etc/vma.conf"                  => "/etc/qvd/vma.conf",
-        "etc/udev/rules.d/05-qvd.rules" => "/etc/udev/rules.d/05-qvd.rules",
-        "etc/polkit-1/rules.d/51-qvd.rules" => "/etc/polkit-1/rules.d/51-qvd.rules",
+        "etc/vma_defaults.conf"                            => "$vma_dst/qvd-vma",
+        "etc/vma.conf"                                     => "/etc/qvd/vma.conf",
+        "etc/udev/rules.d/05-qvd.rules"                    => "/etc/udev/rules.d/05-qvd.rules",
+        "etc/polkit-1/rules.d/51-qvd.rules"                => "/etc/polkit-1/rules.d/51-qvd.rules",
         "etc/polkit-1/localauthority/50-local/52-qvd.pkla" => "/etc/polkit-1/localauthority/50-local/52-qvd.pkla",
+        "etc/systemd/system/qvd-vma.service"               => "/etc/systemd/system/qvd-vma.service",
     },
     install_path => { 'etc' => '/etc' },
 );

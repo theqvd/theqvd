@@ -305,14 +305,20 @@ Up.C = {
                         Up.C.setConfigToken(token, value);
                     });
 
-                    // If Api URL is not setted, assume WAT URL
+                    // If Api URL is not setted, assume the URL the UP is served from.
+                    // #6140: since #6104 the UP API is mounted under /up of the
+                    // admin API (port 443), so it must be <origin>/up/api/ and not
+                    // <origin>/api/ (admin API). Take the directory of the current
+                    // page ('/up/' -> '/up', '/' -> '') as prefix. No ':443' is
+                    // appended any more: origin keeps a non-default port and the
+                    // default one (443/80) is derived from the protocol.
                     if (!Up.C.apiUrl)  {
-                        Up.C.apiUrl = window.location.origin;
-
-                        if (!window.location.port) {
-                            Up.C.apiUrl += ':443';
-                        }
+                        Up.C.apiUrl = window.location.origin +
+                            window.location.pathname.replace(/\/[^\/]*$/, '');
                     }
+
+                    // Avoid '//api/' when apiUrl is configured with trailing slash
+                    Up.C.apiUrl = Up.C.apiUrl.replace(/\/+$/, '');
 
                     // After read configuration file, we will set API address
                     Up.C.initApiAddress();

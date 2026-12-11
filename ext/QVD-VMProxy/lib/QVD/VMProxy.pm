@@ -149,7 +149,7 @@ QVD::VMProxy - Forwards x11 protocol data from QVD-VMA
 
 =head1 AUTHOR
 
-Francisco Trapero, E<lt>ftrapero@qindel.comE<gt>
+The QVD Team E<lt>qvd@qindel.comE<gt>
 
 =head1 COPYRIGHT AND LICENSE
 

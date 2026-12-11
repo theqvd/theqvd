@@ -122,6 +122,9 @@ sub _validate_tenant {
 
 sub recheck_authentication {
     my ($auth, $login, $passwd, $token) = @_;
+    # Scoped tokens depend on the state of their VM session, check them
+    # again on every request.
+    return if defined $auth->{token_scope};
     return (
         $auth->{authenticated} 
             and ( (defined($login) and defined($passwd) and ($auth->{login} eq $login) and ($auth->{passwd} eq $passwd) )
@@ -215,7 +218,7 @@ sub authenticate_bearer {
     my ($auth, $token, $l7r) = @_;
     delete $auth->{autenticated};
 
-    DEBUG "authenticate_bearer('$token')";
+    DEBUG "authenticate_bearer";
 
     for (@{$auth->{plugins}}) {
         if ($_->authenticate_bearer($auth, $token, $l7r)) {
@@ -238,7 +241,7 @@ sub authenticate_bearer {
     
                     $is_authenticated = 1;
                 } else {
-                    DEBUG "Token $token is authenticated but related user is not registered in QVD database";
+                    DEBUG "Token is authenticated but related user is not registered in QVD database";
                 }
             };
             return $is_authenticated;

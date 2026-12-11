@@ -108,17 +108,22 @@ if ( $create && $device && $syspath ) {
 		INFO "Creating device $device: type=$type; major=$major; minor=$minor";
 
 		if ( -e $device ) {
-			INFO "Device $device already exists, not changing it.";
-		} else {
-			run_cmd("mknod", $device, $type, $major, $minor) or LOGDIE "mknod failed";
-
-			if ( $acl_enable ) {
-				DEBUG "Setting ACLs for $device: Setting permissions to $acl_perms for group $acl_group";
-				run_cmd("setfacl", "-m", "g:$acl_group:$acl_perms", $device);
+			# Guard against the add/remove race: with fast unplug/replug a
+			# stale node from a previous device (different major:minor) may
+			# still be here. Only keep it if it already points to the exact
+			# device of this event; otherwise recreate it.
+			my ($cur_major, $cur_minor) = dev_numbers($device);
+			if ( defined $cur_major && $cur_major == $major && $cur_minor == $minor ) {
+				INFO "Device $device already exists with matching $major:$minor, not changing it.";
 			} else {
-				DEBUG "ACLs disabled";
+				INFO "Device $device exists but points to " .
+				     ( defined $cur_major ? "$cur_major:$cur_minor" : "an unknown device" ) .
+				     ", recreating it as $major:$minor";
+				unlink($device) or ERROR "Failed to remove stale $device: $!";
+				create_node($device, $type, $major, $minor);
 			}
-
+		} else {
+			create_node($device, $type, $major, $minor);
 		}
 
 		DEBUG "mknod returned $?";
@@ -128,6 +133,18 @@ if ( $create && $device && $syspath ) {
 } elsif( $delete && $device ) {
 	DEBUG "Starting deletion, device=$device";
 	if ( -e $device ) {
+
+		# Other half of the add/remove race guard: if udev told us the
+		# major:minor being removed and the node on disk no longer matches
+		# it (a newer add already recreated it), leave it alone instead of
+		# deleting a live node.
+		my ($ev_major, $ev_minor) = ($ENV{MAJOR}, $ENV{MINOR});
+		my ($cur_major, $cur_minor) = dev_numbers($device);
+		if ( defined $ev_major && defined $cur_major &&
+		     ( $cur_major != $ev_major || $cur_minor != $ev_minor ) ) {
+			INFO "Device $device now points to $cur_major:$cur_minor, not the removed $ev_major:$ev_minor; leaving it.";
+			exit(0);
+		}
 
 		if ( unlink($device) ) {
 			INFO "Deleted $device";
@@ -154,6 +171,32 @@ if ( $create && $device && $syspath ) {
 # Use the /block/ bit to determine it's a block device. This works both for /block/sda and
 # /block/sda/sda2.
 #
+
+sub create_node {
+	my ($device, $type, $major, $minor) = @_;
+
+	run_cmd("mknod", $device, $type, $major, $minor) or LOGDIE "mknod failed";
+
+	if ( $acl_enable ) {
+		DEBUG "Setting ACLs for $device: Setting permissions to $acl_perms for group $acl_group";
+		run_cmd("setfacl", "-m", "g:$acl_group:$acl_perms", $device);
+	} else {
+		DEBUG "ACLs disabled";
+	}
+}
+
+# Return the (major, minor) of an existing device node in decimal, or an
+# empty list if it can't be determined. Uses the rdev field of stat and
+# the glibc-compatible encoding also used by the kernel, which is correct
+# for the large (>255) majors hidraw can get.
+sub dev_numbers {
+	my ($device) = @_;
+	my $rdev = (stat($device))[6];
+	return unless defined $rdev;
+	my $major = ($rdev >> 8) & 0xfff;
+	my $minor = ($rdev & 0xff) | (($rdev >> 12) & 0xfff00);
+	return ($major, $minor);
+}
 
 sub is_block {
 	my ($syspath) = @_;

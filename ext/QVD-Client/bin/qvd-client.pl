@@ -82,6 +82,7 @@ GetOptions \%opts,
     '--username=s',
     '--password=s',
     '--token=s',
+    '--token-file=s',
     '--host=s',
     '--port=s',
     '--file=s',
@@ -98,6 +99,9 @@ GetOptions \%opts,
 
 $opts{'username'} //= $ENV{QVDLOGIN} // core_cfg('client.user.name');
 $opts{'password'} //= $ENV{QVDPASSWORD} // core_cfg('client.user.password');
+if ( defined(my $token_file = delete $opts{'token-file'}) ) {
+    $opts{'token'} //= QVD::Client::CLI::read_token_file($token_file);
+}
 $opts{'token'} //= $ENV{QVDBEARERTOKEN};
 $opts{'host'} //= $ENV{QVDHOST} // core_cfg('client.host.name');
 $opts{'port'} //= $ENV{QVDPORT} // core_cfg('client.host.port');
@@ -123,6 +127,7 @@ QVD commandline client
 --username         Login username
 --password         Login password
 --token            Login bearer token (used instead of password)
+--token-file       Read the login bearer token from this file ('-' for stdin)
 --host             Server to connect to
 --port             Port QVD is running on
 --file             Open file in VM
@@ -184,6 +189,8 @@ if (defined $delegate->{error}) {
 package QVD::Client::CLI;
 
 use Cwd qw(abs_path);
+use Fcntl qw(O_WRONLY O_CREAT O_EXCL);
+use File::Spec;
 use QVD::Client::SlaveClient;
 use QVD::Log;
 use QVD::Config::Core qw(set_core_cfg core_cfg);
@@ -320,6 +327,21 @@ sub list_vms {
     }
 }
 
+sub read_token_file {
+    my ($file) = @_;
+    my $fh;
+    if ( $file eq '-' ) {
+        $fh = \*STDIN;
+    } else {
+        open($fh, '<', $file) or die "Can't open token file '$file': $!\n";
+    }
+    my $token = <$fh>;
+    close $fh unless $file eq '-';
+    defined $token or die "No token found in '$file'\n";
+    $token =~ s/[\r\n]+\z//;
+    return $token;
+}
+
 sub create_icons {
     my ($vm_data) = @_;
 
@@ -337,6 +359,20 @@ sub create_icons {
 
     if ( ! -x $desktop_dir ) {
         ERROR "Desktop directory '$desktop_dir' not found. Can't create icons";
+        return;
+    }
+
+    # The icons get the token from a file only readable by the user, so
+    # that it is neither written in the icons nor in the command line
+    my $token_file = File::Spec->join($QVD::Client::App::user_dir, 'icons-token');
+    my $tmp = "$token_file.$$";
+    my $tfh;
+    unless ( sysopen($tfh, $tmp, O_WRONLY|O_CREAT|O_EXCL, 0600)
+             and print($tfh "$opts{origtoken}\n")
+             and close($tfh)
+             and rename($tmp, $token_file) ) {
+        ERROR "Failed to save the token for the icons in $token_file: $!";
+        unlink $tmp;
         return;
     }
 
@@ -385,7 +421,7 @@ sub create_icons {
             print $fh "Keywords=QVD_Session\n";
             print $fh "Terminal=false\n";
             print $fh "Name=" . $vm->{name} . "\n";
-            print $fh "Exec=$client_bin --host $opts{'host'} --port $opts{'port'} --token $opts{origtoken} --vm-id " . $vm->{id} . "\n";
+            print $fh "Exec=$client_bin --host $opts{'host'} --port $opts{'port'} --token-file \"$token_file\" --vm-id " . $vm->{id} . "\n";
 
             chmod 0755, $fh or WARN "Can't change permission for $desktop_dir/$icon_name: $!";
             close $fh;

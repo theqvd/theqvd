@@ -27,12 +27,14 @@ use Linux::Proc::Net::TCP;
 use Linux::Proc::Net::UDP;
 use Method::WeakCallback qw(weak_method_callback);
 use Time::HiRes ();
+use IO::Interface::Simple;
 
 use QVD::HKD::Helpers qw(mkppath);
 
 use QVD::HKD::Config;
 use QVD::HKD::Ticker;
 use QVD::HKD::ClusterMonitor;
+use QVD::HKD::VXLANMonitor;
 use QVD::HKD::DHCPDHandler;
 use QVD::HKD::VHCIHandler;
 use QVD::HKD::CommandHandler;
@@ -81,6 +83,10 @@ use Class::StateMachine::Declarative
                                                                  setting_process_limits=> { enter => '_set_process_limits' },
                                                                  preparing_storage     => { enter => '_prepare_storage' },
                                                                  removing_old_fw_rules => { enter => '_remove_fw_rules' },
+								 getting_nat_address   => { enter => '_get_nat_address' },
+								 saving_nat_address    => { enter => '_save_nat_address' },
+								 getting_vxlan_peers   => { enter => '_get_vxlan_peers' },
+								 setting_vxlan_network => { enter => '_set_vxlan_interface' },
                                                                  setting_fw_rules      => { enter => '_set_fw_rules' },
                                                                  saving_loadbal_data   => { enter => '_save_loadbal_data' },
                                                                  ticking               => { enter => '_start_ticker',
@@ -115,14 +121,15 @@ use Class::StateMachine::Declarative
 
                                        stopping_all_agents         => { enter => '_stop_all_agents',
                                                                         on => {_on_all_agents_stopped => '_on_done' } },
-                                       removing_fw_rules           => { enter => '_remove_fw_rules' } ] },
+                                       removing_fw_rules           => { enter => '_remove_fw_rules' },
+			               removing_vxlan_network      => { enter => '_remove_vxlan_interface' } ] },
 
     stopped        => { enter => '_save_state',
                         on => { _on_error => '_on_done' } },
 
     exit           => { enter => '_say_goodbye' };
 
-my $schema_version = '4.3.0';
+my $schema_version = '4.5.0';
 
 sub _on_transient_db_error :OnState('running') {
     shift->{cluster_monitor}->on_transient_db_error
@@ -138,6 +145,7 @@ sub new {
                                             on_reload_done => sub { $self->_on_config_reload_done });
     $self->{l7r} = {};
     $self->{vm} = {};
+    $self->{nat_address} = "";
     $self->{heavy} = AnyEvent::Semaphore->new($self->_cfg('internal.hkd.max_heavy'));
     $self->{query_priority} = 30;
     $self;
@@ -286,6 +294,7 @@ sub _start_db {
     my $self = shift;
     INFO 'Connecting to database';
     my $db = AnyEvent::Pg::Pool->new( {host     => $self->_cfg('database.host'),
+                                       port     => $self->_cfg('database.port'),
                                        dbname   => $self->_cfg('database.name'),
                                        user     => $self->_cfg('database.user'),
                                        password => $self->_cfg('database.password') },
@@ -474,6 +483,9 @@ sub _start_agents {
     $self->{l7r_killer}         = QVD::HKD::L7RKiller->new(%opts,
                                                            on_cmd_abort => sub { $self->_on_l7r_cmd_abort($_[1])});
     $self->{cluster_monitor}    = QVD::HKD::ClusterMonitor->new(%opts);
+    $self->{vxlan_monitor}      = QVD::HKD::VXLANMonitor->new(%opts)
+        if $self->_cfg('vm.network.firewall.nat.iface');
+
     $self->{dhcpd_handler} = QVD::HKD::DHCPDHandler->new(%opts)
         if $self->_cfg("vm.network.use_dhcp");
 
@@ -491,6 +503,15 @@ sub _start_agents {
 
     DEBUG 'Starting Cluster Monitor';
     $self->{cluster_monitor}->run;
+
+    if ($self->{vxlan_monitor}) {
+        DEBUG 'Starting VXLAN Monitor';
+        $self->{vxlan_monitor}->run;
+    }
+    else {
+        $debug and $self->_debug("VM firewall nat is off");
+        INFO "VM Network firewall NAT is administratively disabled, not running VXLAN monitor";
+    }
 
     # DEBUG 'Starting VM command handler';
     # $self->{vm_command_handler}->run;
@@ -910,6 +931,73 @@ sub _set_fw_rules {
     $self->_on_done;
 }
 
+sub _get_nat_address {
+    my $self = shift;
+    if ($self->_cfg('vm.network.firewall.nat.iface')) {
+        my $nat_iface = IO::Interface::Simple->new($self->_cfg('vm.network.firewall.nat.iface'));
+        $self->{nat_address} = $nat_iface->address;
+    }
+    $self->_on_done;
+}
+
+sub _save_nat_address {
+    my $self = shift;
+    $self->_query({n => 1,
+                   log_error => "Unable to update nat address: $self->{nat_address} ip on hosts table in database." },
+                   'update hosts set nat_address = $1 where id = $2', $self->{nat_address}, $self->{node_id})
+	   if length $self->{nat_address};
+    $self->_on_done;
+}
+
+sub _get_vxlan_peers {
+    my $self = shift;
+    $self->_query({save_to => 'peer_nat_addresses',
+                   log_error => 'Unable to retrieve vxlan peers ip data from database' },
+                  q(select h.nat_address from hosts as h, host_runtimes as hr where h.id = hr.host_id and hr.state='running' and h.id != $1), $self->{node_id})
+	   if length $self->{nat_address};
+    $self->_on_done;
+}
+
+sub _set_vxlan_interface {
+    my $self = shift;
+    if ($self->_cfg('vm.network.firewall.nat.iface')) {
+        my $ip_command = $self->_cfg('command.ip');
+	my $brctl = $self->_cfg('command.brctl');
+	my $bridge = $self->_cfg('command.bridge');
+	my $nat_iface = ($self->_cfg('vm.network.firewall.nat.iface'));
+	my $bridge_iface = $self->_cfg('vm.network.bridge');
+        my $vxlan_iface = $self->_cfg('vm.network.vxlan.iface');
+	my $vxlan_id = $self->_cfg('vm.network.vxlan.id');
+
+        DEBUG "Setting up vxlan interface: $vxlan_iface";
+	my @args = ("$ip_command", "link", "add", $vxlan_iface, "type", "vxlan", "id", $vxlan_id, "dev", $nat_iface); 
+	system(@args) == 0 or die "system @args failed: $?";
+
+	my $vxlan_peers = delete $self->{peer_nat_addresses};
+	if ($vxlan_peers) {
+	    DEBUG "Setting vxlan peers";
+	    foreach my $peer (@$vxlan_peers) {
+	        DEBUG "Setting up vxlan peer: $peer->{nat_address}";
+	        my @args_bridge = ("$bridge", "fdb", "append", "to", "00:00:00:00:00:00", "dst",  $peer->{nat_address}, "via", $nat_iface, "dev", $vxlan_iface);
+	        system(@args_bridge) == 0 or die "system @args_bridge failed: $?";
+	    }
+	}
+	system("$ip_command", "link", "set", "up", "dev", $vxlan_iface);
+	system("$brctl", "addif", $bridge_iface, $vxlan_iface);
+    }
+    $self->_on_done;    
+}
+
+sub _remove_vxlan_interface {
+    my $self = shift;
+    my $ip_command = $self->_cfg('command.ip');
+    my $vxlan_iface = $self->_cfg('vm.network.vxlan.iface');
+    my @args = ("$ip_command", "link", "delete", $vxlan_iface);
+    system(@args) if length $self->{nat_address};
+    
+    $self->_on_done;       
+}
+
 sub _remove_fw_rules {
     my $self = shift;
     if ($self->_cfg('internal.vm.network.firewall.enable')) {
@@ -971,7 +1059,7 @@ This module implements the main agent for the HKD daemon.
 
 =head1 AUTHOR
 
-Salvador Fandino, Natalia Serrano.
+The QVD Team E<lt>qvd@qindel.comE<gt>
 
 =head1 COPYRIGHT AND LICENSE
 

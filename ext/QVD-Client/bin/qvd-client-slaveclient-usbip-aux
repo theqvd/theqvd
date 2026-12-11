@@ -17,19 +17,41 @@ BEGIN {
 }
 
 use QVD::Config::Core qw(core_cfg set_core_cfg);
+# Never fall back to the shared, predictable /tmp log: root logs to /var/log, users to their ~/.qvd
+BEGIN {
+    set_core_cfg('log.filename', $> == 0 ? '/var/log/qvd-client-slaveclient-usbip.log'
+                                         : "$ENV{HOME}/.qvd/qvd-client-slaveclient-usbip.log");
+}
 use Linux::USBIP;
 
 use QVD::Log;
 use Socket qw/SOL_SOCKET SO_REUSEADDR SO_KEEPALIVE/;
 use IO::Socket::INET;
+use IO::Socket::UNIX;
+use IO::Select;
+use Errno ();
+use POSIX ();
 
 INFO "QVD-Client Slave Client started";
 $SIG{__WARN__} = sub { WARN "@_"; };
+
+# USB/IP network protocol constants (see the kernel's usbip userspace tools)
+use constant {
+    USBIP_PROTO_VERSION  => 0x0111,
+    OP_REQ_IMPORT        => 0x8003,
+    OP_REP_IMPORT        => 0x0003,
+    OP_REQ_DEVLIST       => 0x8005,
+    OP_REP_DEVLIST       => 0x0005,
+    USBIP_USB_DEVICE_LEN => 312,
+    READ_TIMEOUT         => 15,    # seconds, same as the connect Timeout
+};
 
 # Some parameters
 my %actions = ( bind => \&bind,
                 unbind => \&unbind,
                 connect => \&connect,
+                connect_remote => \&connect_remote,
+                disconnect_remote => \&disconnect_remote,
 );
 
 # TODO: Some security check
@@ -38,18 +60,21 @@ my %actions = ( bind => \&bind,
 my $cmd = shift @ARGV;
 my @args = @ARGV;
 
-
-DEBUG "Trying to load usbip-host module";
-system("modprobe", "usbip-host");
-
-if ( $? == 0 ) {
-	DEBUG "modprobe successful";
-} else {
-	WARN "modprobe returned $?";
-}
-
 DEBUG "Action: $cmd";
-unless ( defined($actions{$cmd}) ) { die "Invoked action is INVALID: $cmd";} 
+unless ( defined($actions{$cmd}) ) { die "Invoked action is INVALID: $cmd";}
+
+# Only local export (bind/unbind/connect) uses usbip-host; remote (TCP) actions don't
+if ( $cmd =~ /^(?:bind|unbind|connect)$/ ) {
+	$ENV{PATH} = "/usr/sbin:/usr/bin:/sbin:/bin";
+	DEBUG "Trying to load usbip-host module";
+	system("modprobe", "usbip-host");
+
+	if ( $? == 0 ) {
+		DEBUG "modprobe successful";
+	} else {
+		WARN "modprobe returned $?";
+	}
+}
 
 # Run command
 $actions{$cmd}->(@args);
@@ -95,3 +120,290 @@ sub connect{
 
 }
 
+## Import a device from a remote usbipd and relay its traffic into the
+## QVD slave channel. The VMA side sees the same "devid speed" line and
+## URB stream it would get from a locally exported device.
+##
+## Recovery strategy: fast phase (4 attempts x 1s) blocks the parent so
+## IPC::Cmd::run can return normally. If the device is still not available
+## (e.g. the user hasn't reconnected the key yet), a background retry daemon
+## child is forked immediately so the GUI stays responsive. The daemon holds
+## $slave open and retries indefinitely — the user can reconnect the key at
+## any time and it will appear in the session without closing QVD.
+sub connect_remote {
+  my ($host, $port, $busid, $fileno) = @_;
+
+  defined $host and defined $port and defined $fileno
+    or die "Usage: connect_remote host port busid fileno";
+
+  $busid = '' unless defined $busid;
+  if ($busid eq '') {
+      $busid = _remote_first_busid($host, $port);
+      INFO "No remote busid given, using first exported device: $busid";
+  }
+
+  my $slave = IO::Socket::INET->new_from_fd($fileno, '+<')
+    or die "Cannot open slave channel fd $fileno: $!";
+  $slave->setsockopt(SOL_SOCKET, SO_KEEPALIVE, 1)
+    or ERROR "Cannot set socket options: SO_KEEPALIVE";
+
+  # Fast phase: covers the normal reattach case where usbip-rebind-loop.sh
+  # re-binds the device within ~2-3s of physical reconnect.
+  my ($remote, $status) = _try_import($host, $port, $busid, 4, 1);
+
+  if (defined $status && $status == 0) {
+      _launch_relay($host, $port, $busid, $slave, $remote);
+      return;
+  }
+  close $remote if defined $remote;
+
+  # Device not ready. Fork a background retry daemon so IPC::Cmd::run
+  # returns and the GUI stays responsive.
+  INFO "USB/IP device $busid not ready after fast phase; starting background retry daemon";
+  defined(my $pid = fork()) or die "Cannot fork retry daemon: $!";
+  if ($pid) {
+      # Parent: record daemon PID (disconnect_remote uses it to stop the daemon).
+      _write_pidfile($host, $port, $pid);
+      INFO "USB/IP retry daemon for $host:$port ($busid) started (pid $pid)";
+      return;
+  }
+
+  # --- Background retry daemon ---
+  # Detach stdio so IPC::Cmd::run in Frame.pm sees EOF and returns.
+  $SIG{TERM} = sub { exit 0 };
+  POSIX::setsid();
+  open STDIN,  '<', '/dev/null';
+  open STDOUT, '>', '/dev/null';
+  open STDERR, '>', '/dev/null';
+
+  # Retry until success or session ends. can_read(0) detects slave EOF
+  # (session closed) without blocking.
+  my $sel     = IO::Select->new($slave);
+  my $attempt = 0;
+  while (1) {
+      if ($sel->can_read(0)) {
+          sysread($slave, my $buf, 1);
+          last;    # EOF: QVD session gone, nothing to attach to
+      }
+      $attempt++;
+      sleep($attempt <= 20 ? 2 : 10);
+
+      my ($r, $s) = eval { _try_import($host, $port, $busid, 1, 0) };
+      next if $@ || !defined $s || $s != 0;
+
+      _launch_relay($host, $port, $busid, $slave, $r);
+      exit 0;
+  }
+  INFO "USB/IP retry daemon for $host:$port ($busid) stopped (session ended)";
+  exit 0;
+}
+
+## Try OP_REQ_IMPORT up to $max_attempts times with $delay seconds between
+## attempts. Returns ($socket, 0) on success or (undef, $last_status) on
+## failure. Never dies: exceptions are caught and logged as warnings.
+sub _try_import {
+  my ($host, $port, $busid, $max_attempts, $delay) = @_;
+  my ($remote, $code, $status);
+  for my $attempt (1 .. $max_attempts) {
+      eval {
+          $remote = _remote_connect($host, $port);
+          _write_all($remote, pack('n n N', USBIP_PROTO_VERSION, OP_REQ_IMPORT, 0) . pack('a32', $busid));
+          (undef, $code, $status) = unpack('n n N', _read_exact($remote, 8, 'usbipd reply header'));
+          $code == OP_REP_IMPORT
+            or die sprintf("Unexpected usbipd reply 0x%04x from %s:%s", $code, $host, $port);
+      };
+      if ($@) {
+          WARN "usbipd $host:$port attempt $attempt/$max_attempts: $@";
+          close $remote if defined $remote;
+          $remote = undef; $status = undef;
+          sleep $delay if $attempt < $max_attempts && $delay;
+          next;
+      }
+      return ($remote, $status) if $status == 0;
+      WARN "usbipd at $host:$port: status $status for $busid (attempt $attempt/$max_attempts)";
+      close $remote; $remote = undef;
+      sleep $delay if $attempt < $max_attempts && $delay;
+  }
+  return (undef, $status);
+}
+
+## Read device info from $remote, write "devid speed" to $slave, fork relay.
+sub _launch_relay {
+  my ($host, $port, $busid, $slave, $remote) = @_;
+
+  my (undef, undef, $busnum, $devnum, $speed) =
+      unpack('a256 a32 N N N', _read_exact($remote, USBIP_USB_DEVICE_LEN, 'usbipd device data'));
+
+  # USB speed enum (include/uapi/linux/usb/ch9.h): 1=low 2=full 3=high 5=super 6=super+
+  # busnum/devnum are bounded by the USB spec (max 127 devices per bus, buses < 256).
+  my %VALID_SPEED = map { $_ => 1 } (1, 2, 3, 5, 6);
+  unless ($VALID_SPEED{$speed} && $busnum < 256 && $devnum < 128) {
+      die sprintf("usbipd at %s:%s returned invalid device data (busnum=%u devnum=%u speed=%u)",
+                  $host, $port, $busnum, $devnum, $speed);
+  }
+
+  my $devid = ($busnum << 16) + $devnum;
+  DEBUG "Imported $busid from $host:$port (devid: $devid, speed: $speed)";
+
+  _write_all($slave, "$devid $speed\n");
+  DEBUG "Sent to slave channel: $devid $speed";
+
+  defined(my $pid = fork()) or die "Cannot fork relay process: $!";
+  if ($pid) {
+      _write_pidfile($host, $port, $pid);
+      INFO "USB/IP relay for $host:$port ($busid) running with pid $pid";
+      return;
+  }
+
+  # Relay child: detach stdio and pump bytes until either side closes.
+  # setsid releases inherited IPC::Cmd pipes; /dev/null lets run() see EOF.
+  $SIG{TERM} = sub { exit 0 };
+  POSIX::setsid();
+  open STDIN,  '<', '/dev/null';
+  open STDOUT, '>', '/dev/null';
+  open STDERR, '>', '/dev/null';
+  _relay($remote, $slave);
+  INFO "USB/IP relay for $host:$port ($busid) finished";
+  _request_reattach($host, $port, $busid);
+  exit 0;
+}
+
+## Stop the relay process serving a remote device
+sub disconnect_remote{
+  my ($host, $port) = @_;
+
+  my $pidfile = _pidfile_path($host, $port);
+  open my $fh, '<', $pidfile
+    or do { WARN "No relay pidfile for $host:$port at $pidfile"; return };
+  my $pid = <$fh>;
+  close $fh;
+  chomp $pid if defined $pid;
+
+  if (defined $pid and $pid =~ /^\d+$/ and kill 0, $pid) {
+      kill TERM => $pid;
+      INFO "USB/IP relay for $host:$port (pid $pid) terminated";
+  } else {
+      WARN "USB/IP relay for $host:$port not running";
+  }
+  unlink $pidfile;
+}
+
+sub _remote_connect {
+  my ($host, $port) = @_;
+  my $remote = IO::Socket::INET->new(PeerAddr => $host,
+                                     PeerPort => $port,
+                                     Proto    => 'tcp',
+                                     Timeout  => 15)
+    or die "Cannot connect to usbipd at $host:$port: $!";
+  $remote->setsockopt(SOL_SOCKET,SO_KEEPALIVE,1) or ERROR "Cannot set socket options: SO_KEEPALIVE";
+  return $remote;
+}
+
+## Ask the remote usbipd for its device list and return the first busid
+sub _remote_first_busid {
+  my ($host, $port) = @_;
+
+  my $remote = _remote_connect($host, $port);
+  _write_all($remote, pack('n n N', USBIP_PROTO_VERSION, OP_REQ_DEVLIST, 0));
+  my ($version, $code, $status) = unpack('n n N', _read_exact($remote, 8, 'usbipd devlist header'));
+  $code == OP_REP_DEVLIST
+    or die sprintf("Unexpected reply 0x%04x from usbipd at %s:%s", $code, $host, $port);
+  $status == 0
+    or die "usbipd at $host:$port failed to list devices (status $status)";
+
+  my ($ndev) = unpack('N', _read_exact($remote, 4, 'usbipd device count'));
+  $ndev > 0 or die "usbipd at $host:$port exports no devices";
+
+  my ($path, $busid) = unpack('a256 a32', _read_exact($remote, USBIP_USB_DEVICE_LEN, 'usbipd device data'));
+  close $remote;
+
+  $busid =~ s/\0.*$//s;
+  return $busid;
+}
+
+## Pump bytes between the remote usbipd and the slave channel until
+## either side closes the connection
+sub _relay {
+  my ($one, $other) = @_;
+
+  my $sel = IO::Select->new($one, $other);
+  my %peer = ( fileno($one) => $other, fileno($other) => $one );
+
+  while (my @ready = $sel->can_read) {
+      for my $fh (@ready) {
+          my $n = sysread($fh, my $buf, 65536);
+          unless (defined $n) {
+              next if $! == Errno::EINTR;
+              DEBUG "Relay read error: $!";
+              return;
+          }
+          return if $n == 0;
+          _write_all($peer{fileno($fh)}, $buf) or return;
+      }
+  }
+}
+
+sub _write_all {
+  my ($fh, $data) = @_;
+  my $off = 0;
+  while ($off < length $data) {
+      my $w = syswrite($fh, $data, length($data) - $off, $off);
+      unless (defined $w) {
+          next if $! == Errno::EINTR;
+          DEBUG "Relay write error: $!";
+          return;
+      }
+      $off += $w;
+  }
+  return 1;
+}
+
+## Read exactly $len bytes from the usbipd handshake. Dies if the whole read
+## takes longer than READ_TIMEOUT: a peer that accepts the TCP connection and
+## then stays silent must not block the client forever (#6136).
+sub _read_exact {
+  my ($fh, $len, $what) = @_;
+  my $buf = '';
+  my $deadline = time + READ_TIMEOUT;
+  my $sel = IO::Select->new($fh);
+  while (length($buf) < $len) {
+      my $left = $deadline - time;
+      die "Timeout (" . READ_TIMEOUT . "s) reading $what" if $left <= 0;
+      next unless $sel->can_read($left);
+      my $n = sysread($fh, $buf, $len - length($buf), length($buf));
+      unless (defined $n) {
+          next if $! == Errno::EINTR;
+          die "Error reading $what: $!";
+      }
+      die "Connection closed while reading $what" if $n == 0;
+  }
+  return $buf;
+}
+
+sub _pidfile_path {
+  my ($host, $port) = @_;
+  my $dir = ($ENV{HOME} // '/tmp') . '/.qvd';
+  mkdir $dir unless -d $dir;
+  my $tag = "$host-$port";
+  $tag =~ s/[^\w.-]/_/g;
+  return "$dir/usbip-tcp-$tag.pid";
+}
+
+sub _write_pidfile {
+  my ($host, $port, $pid) = @_;
+  my $pidfile = _pidfile_path($host, $port);
+  open my $fh, '>', $pidfile
+    or do { WARN "Cannot write relay pidfile $pidfile: $!"; return };
+  print $fh "$pid\n";
+  close $fh;
+}
+
+sub _request_reattach {
+  my ($host, $port, $busid) = @_;
+  my $sockpath = ($ENV{HOME} // '/tmp') . '/.qvd/usbipreattach';
+  return unless -S $sockpath;
+  my $s = IO::Socket::UNIX->new(Peer => $sockpath) or return;
+  print $s "TCP:$host:$port" . ($busid ne '' ? ":$busid" : '') . "\n";
+  close $s;
+  INFO "Reattach requested via usbipreattach socket for TCP:$host:$port:$busid";
+}

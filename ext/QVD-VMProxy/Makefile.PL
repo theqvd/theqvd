@@ -5,7 +5,7 @@ use ExtUtils::MakeMaker;
 # the contents of the Makefile that is written.
 WriteMakefile(
     NAME              => 'QVD::VMProxy',
-    AUTHOR            => 'QVD Team <qvd@qindel.es>',
+    AUTHOR            => 'The QVD Team <qvd@qindel.com>',
     VERSION	          => '4.0'.$ENV{BUILD_NUMBER},
     ABSTRACT          => 'QVD::VMProxy',
     EXE_FILES         => [ ],

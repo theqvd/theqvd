@@ -8,6 +8,7 @@ use QVD::Log;
 use QVD::DB::Simple;
 use Sys::Hostname;
 use File::Slurp;
+use File::Temp qw(tempdir);
 
 db->erase;
 db->deploy;
@@ -70,5 +71,11 @@ $admin->cmd_vm_add(name => 'Test VM 1',
 	      ip => '',
 	      );
 
-$admin->cmd_config_ssl(key => scalar read_file('certs/server-key.pem'),
-		    cert => scalar read_file('certs/server-cert.pem'));
+# Certificado autofirmado de prueba, generado al vuelo
+my $ssl_dir = tempdir(CLEANUP => 1);
+system('openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-sha256', '-days', '60',
+       '-subj', '/CN=QVD Test',
+       '-keyout', "$ssl_dir/server-key.pem", '-out', "$ssl_dir/server-cert.pem") == 0
+    or die "openssl failed: $?";
+$admin->cmd_config_ssl(key => scalar read_file("$ssl_dir/server-key.pem"),
+		    cert => scalar read_file("$ssl_dir/server-cert.pem"));

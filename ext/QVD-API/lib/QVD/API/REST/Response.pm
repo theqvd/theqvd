@@ -109,7 +109,10 @@ sub _get_property_value
 {
     my ($self,$dbix_object,$property) = @_;
 
-    my $properties = $self->data->{extra}->{$dbix_object->id}->properties;
+    # Issue #5963: $dbix_object puede ser un hashref plano (HashRefInflator)
+    # en vez de un DBIx::Class Row - ->id no existe en ese caso, usar ->{id}.
+    my $obj_id = blessed($dbix_object) ? $dbix_object->id : $dbix_object->{id};
+    my $properties = $self->data->{extra}->{$obj_id}->properties;
     for my $prop_id (keys %$properties) {
         if ($properties->{$prop_id}->{key} eq $property)
         {

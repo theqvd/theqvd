@@ -31,7 +31,7 @@ C:/strawberry/perl/lib/IO/Pipe.pm
 C:/strawberry/perl/lib/IO/Seekable.pm
 C:/strawberry/perl/lib/IO/Select.pm
 C:/strawberry/perl/lib/IO/Socket.pm
-C:/Documents and Settings/narenas/QVDX/ext/IO-Socket-Forwarder/lib/IO/Socket/Forwarder.pm
+C:/Documents and Settings/build/QVDX/ext/IO-Socket-Forwarder/lib/IO/Socket/Forwarder.pm
 C:/strawberry/perl/lib/IO/Socket/INET.pm
 C:/strawberry/perl/site/lib/IO/Socket/SSL.pm
 C:/strawberry/perl/lib/IO/Socket/UNIX.pm
@@ -53,13 +53,13 @@ C:/strawberry/perl/lib/POSIX.pm
 C:/strawberry/perl/site/lib/Proc/Background.pm
 C:/strawberry/perl/site/lib/Proc/Background/Unix.pm
 C:/strawberry/perl/site/lib/Proc/Background/Win32.pm
-C:/Documents and Settings/narenas/QVDX/ext/QVD-Client/lib/QVD/Client/Frame.pm
-C:/Documents and Settings/narenas/QVDX/ext/QVD-Client/lib/QVD/Client/Proxy.pm
-C:/Documents and Settings/narenas/QVDX/ext/QVD-Config/lib/QVD/Config.pm
-C:/Documents and Settings/narenas/QVDX/ext/QVD-Config/lib/QVD/Config/Defaults.pm
-C:/Documents and Settings/narenas/QVDX/ext/QVD-HTTP/lib/QVD/HTTP/Headers.pm
-C:/Documents and Settings/narenas/QVDX/ext/QVD-HTTP/lib/QVD/HTTP/StatusCodes.pm
-C:/Documents and Settings/narenas/QVDX/ext/QVD-HTTPC/lib/QVD/HTTPC.pm
+C:/Documents and Settings/build/QVDX/ext/QVD-Client/lib/QVD/Client/Frame.pm
+C:/Documents and Settings/build/QVDX/ext/QVD-Client/lib/QVD/Client/Proxy.pm
+C:/Documents and Settings/build/QVDX/ext/QVD-Config/lib/QVD/Config.pm
+C:/Documents and Settings/build/QVDX/ext/QVD-Config/lib/QVD/Config/Defaults.pm
+C:/Documents and Settings/build/QVDX/ext/QVD-HTTP/lib/QVD/HTTP/Headers.pm
+C:/Documents and Settings/build/QVDX/ext/QVD-HTTP/lib/QVD/HTTP/StatusCodes.pm
+C:/Documents and Settings/build/QVDX/ext/QVD-HTTPC/lib/QVD/HTTPC.pm
 C:/strawberry/perl/lib/Scalar/Util.pm
 C:/strawberry/perl/lib/Scalar/Util/PP.pm
 C:/strawberry/perl/lib/SelectSaver.pm
@@ -371,7 +371,7 @@ C:/strawberry/perl/lib/integer.pm
 C:/strawberry/perl/lib/mro.pm
 C:/strawberry/perl/lib/overload.pm
 C:/strawberry/perl/lib/parent.pm
-C:/Documents and Settings/narenas/QVDX/ext/QVD-Client/bin/qvd-gui-client.pl
+C:/Documents and Settings/build/QVDX/ext/QVD-Client/bin/qvd-gui-client.pl
 C:/strawberry/perl/lib/re.pm
 C:/strawberry/perl/lib/sort.pm
 C:/strawberry/perl/lib/strict.pm
@@ -936,7 +936,7 @@ C:/strawberry/perl/lib/auto/threads/shared/shared.bs
 C:/strawberry/perl/lib/auto/threads/shared/shared.dll
 C:/strawberry/perl/lib/auto/threads/threads.bs
 C:/strawberry/perl/lib/auto/threads/threads.dll
-C:/Documents and Settings/narenas/QVDX/ext/QVD-Client/bin/qvd-gui-client.pl
+C:/Documents and Settings/build/QVDX/ext/QVD-Client/bin/qvd-gui-client.pl
 C:/strawberry/perl/lib/unicore/Canonical.pl
 C:/strawberry/perl/lib/unicore/Exact.pl
 C:/strawberry/perl/lib/unicore/PVA.pl

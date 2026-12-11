@@ -80,7 +80,7 @@ QVD::VNCProxy - Forwards a VNC connection through QVD VMA
 
 =head1 AUTHOR
 
-Salvador FandiE<ntilde>o, E<lt>sfandino@yahoo.comE<gt>
+The QVD Team E<lt>qvd@qindel.comE<gt>
 
 =head1 COPYRIGHT AND LICENSE
 

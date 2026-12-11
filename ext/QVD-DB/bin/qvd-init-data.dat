@@ -23,7 +23,7 @@ api.public.footer.link.2.src.es	http://theqvd.com/es/contacto	-1
 
 id	name	password	tenant_id	description
 
-0	batman	6pRdrEBsPZiYgYIj/sHChTdtb6EoW/m+yyTTu7GzKVw	0	\N
+0	batman	&RECOVERY_PASSWORD(6pRdrEBsPZiYgYIj/sHChTdtb6EoW/m+yyTTu7GzKVw)	0	\N
 1	superadmin	kxs9c0f0qnWnPdxubiX2KlCpe/fLcvOkeDqnar/NdKc	0	\N
 2	admin	5gdTjBVViDLKyfCyWme65LnIKLIOZ/JYmKL1RvxS+v8	1	\N
 

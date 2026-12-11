@@ -4,7 +4,6 @@ set -e
 
 case "$1" in
     configure)
-    update-rc.d qvd-vma defaults
     echo -n "
 directory : /var/run/qvd/qvd4cups
 prehook_raw : /usr/lib/qvd/bin/qvd-send-printjob

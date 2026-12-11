@@ -29,7 +29,7 @@ Perhaps a little code snippet.
 
 =head1 AUTHOR
 
-Salvador FandiE<ntilde>o, C<< <sfandino at yahoo.com> >>
+The QVD Team E<lt>qvd@qindel.comE<gt>
 
 =head1 COPYRIGHT
 

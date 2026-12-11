@@ -35,6 +35,16 @@ my $x_start_retry    = cfg('internal.l7r.retry.x_start');
 my $x_start_timeout  = cfg('internal.l7r.timeout.x_start');
 my $vma_timeout      = cfg('internal.l7r.timeout.vma');
 my $short_session    = cfg('internal.l7r.short_session');
+my $token_expiration = cfg('l7r.auth.token_expiration_in_sec');
+my $token_min_ttl    = cfg('l7r.auth.token_min_renewal_time_in_sec');
+
+# Scope of the token given to the VMA for the desktop icons: it can only
+# list and connect to the application VMs of the user.
+my $icons_scope      = 'desktop_icons';
+
+# Attempts of the transaction that gets the VM in connect_to_vm when it
+# fails with a serialization error
+my $vm_lookup_retries = 5;
 
 sub new {
     my $class = shift;
@@ -114,6 +124,7 @@ sub authenticate_user {
     my ($l7r, $method, $url, $headers) = @_;
     
     my $auth = $l7r->_authenticate_user($headers);
+    $l7r->_forbid_scoped_token($auth);
     
     my $query = (uri_split $url)[3];
     my %params = uri_query_split $query;
@@ -126,7 +137,9 @@ sub authenticate_user {
     my $store_auth_params = $params{store_auth} // 0;
     if($store_auth_params) {
         txn_do {
-            my $uas = rs('User_Auth_Parameters')->create({ parameters => $l7r->json->encode($auth->{params}) });
+            my $uas = rs('User_Auth_Parameters')->update_or_create({
+                id => $auth->{user_id},
+                parameters => $l7r->json->encode($auth->{params}) });
             $l7r->{uas} = $uas;
             $response->{auth_params_id} = $uas->id;
         };
@@ -140,6 +153,7 @@ sub create_auth_token {
     my ($l7r, $method, $url, $headers) = @_;
 
     my $auth = $l7r->_authenticate_user($headers);
+    $l7r->_forbid_scoped_token($auth);
 
     my $query = (uri_split $url)[3];
     my %params = uri_query_split $query;
@@ -150,23 +164,81 @@ sub create_auth_token {
 
     # Store auth paramaters if needed
     txn_do {
-        my $uas = rs('User_Auth_Parameters')->create({ parameters => $l7r->json->encode($auth->{params}) });
+        my $uas = rs('User_Auth_Parameters')->update_or_create({
+                id => $auth->{user_id},
+                parameters => $l7r->json->encode($auth->{params}) });
         $response->{auth_params_id} = $uas->id;
 
-        my $session_token = rs('User_Token')->create( {
-            token => generate_sid(),
-            expiration      => time + (3600*24),
-            user_id         => $auth->{user}->id,
-            vm_id           => undef,
-            auth_params_id  => $uas->id,
-            multi_use       => 1
-        });
+        my $session_token = _get_session_token($auth->{user}->id, undef, $uas->id);
 
         $response->{auth_token} = encode_base64($session_token->token);
     };
 
     $l7r->send_http_response_with_body( HTTP_OK, 'application/json', [],
                                         $l7r->json->encode($response) );
+}
+
+sub _get_session_token {
+    my ($user_id, $vm_id, $auth_params_id) = @_;
+    my $now = time;
+    my $session_auth = rs('User_Token')->search({
+        user_id    => $user_id,
+        scope      => undef,
+        expiration => { '>' => $now + $token_min_ttl }
+    })->first;
+
+    # If no valid token exists or the expiration is less than 1 hour, create a new one
+    unless ($session_auth) {
+        $session_auth = rs('User_Token')->create({
+            token             => generate_sid(),
+            expiration        => $now + $token_expiration,
+            user_id           => $user_id,
+            vm_id             => $vm_id,
+            auth_params_id    => $auth_params_id,
+            multi_use         => 1
+        });
+        # Delete old tokens for this user
+        rs('User_Token')->search({
+            user_id    => $user_id,
+            expiration => { '<' => $now }
+        })->delete;
+    }
+    return $session_auth;
+}
+
+sub _create_icons_token {
+    my ($user_id, $vm_id, $auth_params_id) = @_;
+    my $now = time;
+    txn_do {
+        rs('User_Token')->search({
+            user_id    => $user_id,
+            expiration => { '<' => $now }
+        })->delete;
+        rs('User_Token')->create({
+            token             => generate_sid(),
+            expiration        => $now + $token_expiration,
+            user_id           => $user_id,
+            vm_id             => $vm_id,
+            auth_params_id    => $auth_params_id,
+            multi_use         => 1,
+            scope             => $icons_scope
+        });
+    };
+}
+
+sub _revoke_icons_tokens {
+    my $vm_id = shift;
+    txn_do {
+        rs('User_Token')->search({ vm_id => $vm_id, scope => $icons_scope })->delete;
+    };
+}
+
+sub _forbid_scoped_token {
+    my ($l7r, $auth) = @_;
+    if (defined $auth->{token_scope}) {
+        INFO "Operation not allowed with a token of scope $auth->{token_scope}";
+        $l7r->throw_http_error(HTTP_FORBIDDEN, "Operation not allowed with this token");
+    }
 }
 
 sub list_of_applications_processor {
@@ -201,13 +273,18 @@ sub send_list_of_vm {
     $auth->before_list_of_vms;
     my $user_id = $auth->{user}->id;
 
+    # The desktop icons token only sees application VMs
+    my @vms = ( (defined $auth->{token_scope} and !$opts{is_application})
+                ? ()
+                : $auth->list_of_vm($url, $headers) );
+
     my @vm_list = ( map { { id                => $_->vm_runtime->vm_id,
                             state             => $_->vm_runtime->vm_state,
                             name              => $_->vm_runtime->vm->name,
                             blocked           => $_->vm_runtime->blocked,
                             is_application    => $_->osf->is_application } }
                     grep { $_->osf->is_application == $opts{is_application} }
-                    $auth->list_of_vm($url, $headers) );
+                    @vms );
 
     if (@vm_list) {
         DEBUG sprintf "User $user_id has %d virtual machines", scalar @vm_list;
@@ -266,42 +343,63 @@ sub connect_to_vm_processor {
         $l7r->throw_http_error(HTTP_FORBIDDEN,
                                "Invalid parameters @forbidden");
     }
-    
-    my $vm = txn_eval {
-        my $vm;
-        $vm = rs(VM_Runtime)->search({vm_id => $vm_id})->first // do {
-            INFO 'The requested virtual machine does not exist,)'. " VM_ID: $vm_id";
-            $l7r->throw_http_error(HTTP_NOT_FOUND, "The requested virtual machine does not exist");
-        };
-        $vm->blocked and do {
-            INFO 'The requested virtual machine is offline for maintenance'. " VM_ID: $vm_id";
-            $l7r->throw_http_error(HTTP_FORBIDDEN,
-                                       "The requested virtual machine is offline for maintenance");
-        };
-        # FIXME: at this point we have not checked yet if the user can
-        # access this machine!!!
-        $vm->update({real_user_id => $user_id});
-        return $vm,
-    };
 
-    if (!$vm) {
-        $l7r->throw_http_error(HTTP_NOT_FOUND, $@);
+    if (defined $auth->{token_scope}) {
+        my $target = ($vm_id =~ /^\d+$/ and rs(VM)->find($vm_id));
+        unless ($target and $target->user_id == $user_id and $target->osf->is_application) {
+            INFO "Token of scope $auth->{token_scope} used to access VM $vm_id, which is not an application VM of user $user_id";
+            $l7r->throw_http_error(HTTP_FORBIDDEN,
+                                   "You are not allowed to access requested virtual machine");
+        }
+    }
+    
+    my $vm;
+    for my $attempt (1 .. $vm_lookup_retries) {
+        $vm = txn_eval {
+            my $vm;
+            $vm = rs(VM_Runtime)->search({vm_id => $vm_id})->first // do {
+                INFO 'The requested virtual machine does not exist,)'. " VM_ID: $vm_id";
+                $l7r->throw_http_error(HTTP_NOT_FOUND, "The requested virtual machine does not exist");
+            };
+            $vm->blocked and do {
+                INFO 'The requested virtual machine is offline for maintenance'. " VM_ID: $vm_id";
+                $l7r->throw_http_error(HTTP_FORBIDDEN,
+                                           "The requested virtual machine is offline for maintenance");
+            };
+            # FIXME: at this point we have not checked yet if the user can
+            # access this machine!!!
+            $vm->update({real_user_id => $user_id});
+            return $vm,
+        };
+        last if $vm;
+
+        # Not found or blocked: send the error as it was thrown
+        die $@ if ref $@ eq 'QVD::HTTPD::Exception';
+
+        # Concurrent connections can make the transaction fail with a
+        # serialization error. It only sets real_user_id, so it can be
+        # retried safely. DBIx::Error gives the SQLSTATE (40001, 40P01)
+        # whatever the language of the PostgreSQL messages.
+        my $transient = UNIVERSAL::isa($@, 'DBIx::Error::SerializationFailure') ||
+                        UNIVERSAL::isa($@, 'DBIx::Error::DeadlockDetected');
+        my $err = "$@";
+        chomp $err;
+        if ($transient and $attempt < $vm_lookup_retries) {
+            INFO "Transient database error getting VM $vm_id (attempt $attempt), retrying: $err";
+            select undef, undef, undef, 0.2 + rand 0.3;
+            next;
+        }
+        ERROR "Unable to get VM $vm_id from the database: $err";
+        $l7r->throw_http_error(HTTP_SERVICE_UNAVAILABLE,
+                               "The requested virtual machine is not available: database error, retry later.");
     }
 
     my $slave_key = generate_slave_key();
 
-    my $uas = rs('User_Auth_Parameters')->create({ parameters => $l7r->json->encode($auth->{params}) });
+    my $uas = rs('User_Auth_Parameters')->update_or_create({
+                 id => $auth->{user_id},
+                 parameters => $l7r->json->encode($auth->{params}) });
 
-    my $session_auth = rs('User_Token')->create( {
-        token             => generate_sid(),
-        expiration        => time + (3600*24),
-        user_id           => $user_id,
-        vm_id             => $vm_id,
-        auth_params_id    => $uas->id,
-        multi_use         => 1
-    });
-
-    $params{auth_token}   = $session_auth->token;
     $params{host_address} = $this_host->address;
 
 
@@ -312,6 +410,8 @@ sub connect_to_vm_processor {
                                    "You are not allowed to access requested virtual machine");
         }
         $l7r->_takeover_vm($vm);
+        # A new session gets a new desktop icons token
+        _revoke_icons_tokens($vm_id);
         $l7r->_assign_vm($vm);
         $auth->before_connect_to_vm;
         $l7r->_start_and_wait_for_vm($vm);
@@ -319,7 +419,7 @@ sub connect_to_vm_processor {
                    $vm->combined_properties,
                    $auth->params,
                    'qvd.slave.key' => $slave_key);
-        $l7r->_start_x($vm, %params);
+        $l7r->_start_x($vm, $user_id, $uas->id, %params);
         $l7r->_wait_for_x($vm);
         $l7r->_run_forwarder($vm, %params);
     };
@@ -342,6 +442,7 @@ sub stop_vm_processor {
     txn_do { $this_host->counters->incr_http_requests; };
     DEBUG 'method stop_vm requested';
     my $auth = $l7r->_authenticate_user($headers);
+    $l7r->_forbid_scoped_token($auth);
     my $user_id = $auth->{user}->id;
 
     if ($this_host->runtime->blocked) {
@@ -425,7 +526,7 @@ sub _authenticate_user {
         ERROR "Failed login attempt from user $login" unless $is_authenticated;
     } elsif (defined($token)){
         $is_authenticated = $auth->authenticate_bearer( $token, $l7r );
-        ERROR "Failed login attempt with token $token" unless $is_authenticated;
+        ERROR "Failed login attempt with token" unless $is_authenticated;
     }
 
     if($is_authenticated) {
@@ -456,7 +557,7 @@ sub _takeover_vm {
         txn_eval {
             DEBUG "txn_eval in _takeover_vm for VM_ID: ". $vm->id;
             $vm->discard_changes;
-            if ($vm->user_state ne 'disconnected') {
+            if ($vm->vm_state eq 'running' && $vm->user_state eq 'connected') {
                 die "user is connected from another L7R instance yet";
             }
             $vm->set_user_state('connecting',
@@ -487,8 +588,6 @@ sub _takeover_vm {
 
         LOGDIE "Unable to acquire VM, close other clients\n" if time > $timeout;
         sleep($vm_poll_time);
-
-        # FIXME: check the VM has not left the state running
     }
 }
 
@@ -585,9 +684,23 @@ sub _stop_and_wait_for_vm {
 }
 
 sub _start_x {
-    my ($l7r, $vm, @params) = @_;
+    my ($l7r, $vm, $user_id, $auth_params_id, @params) = @_;
     my $vm_id = $vm->id;
     $l7r->_tell_client("Starting X session at VM $vm_id");
+
+    # The VMA only needs the session token to create the desktop icons.
+    # VMAs that do not know needs_auth_token get it as before. It is a
+    # token restricted to the application VMs of the user and to the
+    # lifetime of this session.
+    my $needs_token = eval { $l7r->_vma_client($vm)->needs_auth_token };
+    if (defined $needs_token and !$needs_token) {
+        DEBUG "VMA does not need the session token, not sending it. VM_ID: $vm_id";
+    }
+    else {
+        my $icons_token = _create_icons_token($user_id, $vm_id, $auth_params_id);
+        push @params, auth_token => $icons_token->token;
+    }
+
     my $resp;
     for (0..$x_start_retry) {
         my $vma = $l7r->_vma_client($vm);
@@ -721,7 +834,7 @@ if you don't export anything, such as for a purely object-oriented module.
 
 =head1 AUTHOR
 
-Salvador Fandino, C<< <sfandino at yahoo.com> >>
+The QVD Team E<lt>qvd@qindel.comE<gt>
 
 =head1 COPYRIGHT
 

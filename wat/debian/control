@@ -1,7 +1,7 @@
 Source: qvd-wat
 Section: miscelaneous
 Priority: optional
-Maintainer: Nicolas Arenas <nicolas.arenas@gmail.com>
+Maintainer: The QVD Team <qvd@qindel.com>
 Build-Depends: debhelper (>= 8.0.0)
 Standards-Version: 3.9.4
 Homepage: http://theqvd.com

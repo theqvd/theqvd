@@ -44,7 +44,6 @@ my $build = Module::Build->new(
         'QVD::DB::Simple' => 0,
         'QVD::L7R::LoadBalancer' => 0,
         'QVD::VMProxy' => 0,
-        'TryCatch' => 0,
         'Try::Tiny' => 0,
     },
     script_files => [ 'bin/qvd-api.debrc.pl', 'bin/qvd-api.initrc.pl', 'bin/qvd-api.pl', 'bin/qvd-api.service' ],

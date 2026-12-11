@@ -91,14 +91,25 @@ sub _save_state {
 sub _load_row {
     my $self = shift;
     $self->_query({save_to_self => 1}, <<'EOQ', $self->{vm_id});
-select name, user_id, osf_id,
-       di_tag, ip, storage,
-       login, parameters
-  from vms, users, user_auth_parameters
-  where vms.id = $1
-    and users.id = vms.user_id
-    and user_auth_parameters.id in
-  (select max(auth_params_id) from user_tokens where vm_id = vms.id)
+SELECT
+    vms.name,
+    vms.user_id,
+    vms.osf_id,
+    vms.di_tag,
+    vms.ip,
+    vms.storage,
+    users.login,
+    COALESCE(user_auth_parameters.parameters, '{}') AS parameters
+FROM
+    vms
+JOIN
+    users
+    ON users.id = vms.user_id
+LEFT JOIN
+    user_auth_parameters
+    ON user_auth_parameters.id = users.id
+WHERE
+    vms.id = $1
 EOQ
 }
 
@@ -126,9 +137,12 @@ sub _calculate_attrs {
 
     # When you need to run lxc containers inside a hypervisor like VMware you must configure lxc.net.type as macvlan. 
     if ( $self->_cfg('vm.hypervisor') eq "lxc" && $self->_cfg('vm.lxc.net.type') eq "macvlan" ) {
-      $self->{mac}         = $self->_gen_random_mac_suffix();
+         $self->{mac} = $self->_gen_random_mac_suffix();
+    # For thousands of lxc containers, We recommend using the IPVLAN plugin. This plugin avoids mac flooding in some network switches.
+    } elsif ( $self->_cfg('vm.hypervisor') eq "lxc" && $self->_cfg('vm.lxc.net.type') eq "ipvlan" ) {
+         $self->{mac} = undef;
     } else {	    
-      $self->{mac}         = $self->_ip_to_mac($self->{ip});
+         $self->{mac} = $self->_ip_to_mac($self->{ip});
     }
 
     $self->{rpc_service} = sprintf("http://%s:%d/vma", $self->{ip}, $self->{vma_port});
@@ -226,21 +240,34 @@ sub _fw_rules {
 
     my $dhcp_accept = ($self->_cfg('vm.network.use_dhcp') ? 'ACCEPT' : 'DROP');
 
-    return ( [-N => $INPUT,   -P => 'ACCEPT'],
-             [-N => $FORWARD, -P => 'ACCEPT'],
+    # DHCP is unnecessary if the administrator forgot to disable DHCP
+    # and the IPVLAN plugin is configured.
+    if ($dhcp_accept eq "ACCEPT" && $self->_cfg('vm.lxc.net.type') eq "ipvlan")
+    { $dhcp_accept = "DROP"; }
 
-             [-A => $FORWARD => -s => '!', $mac, -j => 'DROP'],
-             [-A => $INPUT   => -s => '!', $mac, -j => 'DROP'],
-             [-A => $FORWARD => -p => '0x800', '--ip-source' => '!', $ip, -j => 'DROP'],
-             [-A => $INPUT   => -p => '0x800', '--ip-protocol' => '17',   # allow DHCP requests to host
-                                               '--ip-source' => '0.0.0.0',
-                                               '--ip-destination-port' => '67', -j => $dhcp_accept],
-             [-A => $FORWARD => -p => '0x800', '--ip-protocol' => '17',   # do not let DHCP traffic leave the host
-                                               '--ip-destination-port' => '67', -j => 'DROP'],
-             [-A => $INPUT   => -p => '0x800', '--ip-source' => '!', $ip, -j => 'DROP'],
+    my @macrules = ( [-A => $FORWARD => -s => '!', $mac, -j => 'DROP'],
+                     [-A => $INPUT   => -s => '!', $mac, -j => 'DROP'] );
 
-             [-A => INPUT    => -i => $iface, -j => $INPUT  ],
-             [-A => FORWARD  => -i => $iface, -j => $FORWARD] );
+    my @rules =  ( [-N => $INPUT,   -P => 'ACCEPT'],
+                   [-N => $FORWARD, -P => 'ACCEPT'],
+
+                   [-A => $FORWARD => -p => '0x800', '--ip-source' => '!', $ip, -j => 'DROP'],
+                   [-A => $INPUT   => -p => '0x800', '--ip-protocol' => '17',   # allow DHCP requests to host
+                                                     '--ip-source' => '0.0.0.0',
+                                                     '--ip-destination-port' => '67', -j => $dhcp_accept],
+                   [-A => $FORWARD => -p => '0x800', '--ip-protocol' => '17',   # do not let DHCP traffic leave the host
+                                                     '--ip-destination-port' => '67', -j => 'DROP'],
+                   [-A => $INPUT   => -p => '0x800', '--ip-source' => '!', $ip, -j => 'DROP'],
+
+                   [-A => INPUT    => -i => $iface, -j => $INPUT  ],
+                   [-A => FORWARD  => -i => $iface, -j => $FORWARD] );
+
+     if (defined($mac)) {
+             my $index = 2;
+             splice(@rules, $index, 0, @macrules);
+     }
+
+     return @rules;
 }
 
 sub _set_fw_rules {
@@ -278,7 +305,7 @@ sub _remove_fw_rules {
             for (`$ebtables -L $chain --Ln`) {
                 chomp;
                 if ($_ =~ $j) {
-                    my $n = (split / /, $_)[0];
+                    my ($n) = split /[\s.]+/, $_;
                     $debug and $self->_debug("deleting rule $_");
                     DEBUG "Deleting rule '$_'";
                     if (system $ebtables => -D => $chain => $n) {
@@ -449,8 +476,9 @@ sub _expire {
     $self->_rpc( { retry_count => 0, ignore_errors => 1 }, expire => @args );
 }
 
-sub _run_prestart_hook { shift->_run_hook('prestart') }
+sub _run_prestart_hook  { shift->_run_hook('prestart') }
 sub _run_poststart_hook { shift->_run_hook('poststart') }
-sub _run_poststop_hook { shift->_run_hook('poststop') }
+sub _run_poststop_hook  { shift->_run_hook('poststop') }
+sub _run_zombie_hook    { shift->_run_hook('zombie') }
 
 1;

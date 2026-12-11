@@ -9,7 +9,7 @@ if  ( defined $ENV{BUILD_NUMBER} ) {
 
 WriteMakefile(
     NAME                => 'QVD::SimpleRPC',
-    AUTHOR              => 'Salvador Fandino <sfandino@yahoo.com>',
+    AUTHOR              => 'The QVD Team <qvd@qindel.com>',
     VERSION             => '3.1'.$SUF_VERSION,
     ABSTRACT       => 'lib/QVD/SimpleRPC.pm',
     PL_FILES            => {},

@@ -4,6 +4,8 @@ use strict;
 use warnings;
 
 use parent qw(DBIx::Class);
+use QVD::Config::Core;
+use QVD::Log;
 
 __PACKAGE__->load_components(qw/Core/);
 __PACKAGE__->table('host_counters');
@@ -19,16 +21,19 @@ __PACKAGE__->add_columns(
 __PACKAGE__->set_primary_key('host_id');
 __PACKAGE__->belongs_to(host => 'QVD::DB::Result::Host', 'host_id');
 
-
 sub _incr_field {
     my ($host, $field) = @_;
 
-    for (1..5) {
-        eval { $host->update ({ $field => 1 + $host->$field }); };
-        last unless $@;
-        if ($@ =~ /could not serialize access due to concurrent update/) {
-            select undef, undef, undef, 0.2 + rand 0.3;
+    if (core_cfg('l7r.host_counters.enable')) {
+        for (1 .. core_cfg('l7r.host_counters.update_retries')) {
+            eval { $host->update ({ $field => 1 + $host->$field }); };
+            last unless $@;
+            if ($@ =~ /could not serialize access due to concurrent update/) {
+                select undef, undef, undef, 0.2 + rand 0.3;
+            }
         }
+    } else {
+        DEBUG "Not updating host_counters l7r.host_counters.enable is 0";
     }
 }
 

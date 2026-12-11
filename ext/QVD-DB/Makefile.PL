@@ -11,7 +11,7 @@ if  ( defined $ENV{BUILD_NUMBER} ) {
 
 WriteMakefile(
     NAME          => 'QVD::DB',
-    AUTHOR        => 'QVD Team <qvd@qindel.es>',
+    AUTHOR        => 'The QVD Team <qvd@qindel.com>',
     VERSION       => '3.5'.$SUF_VERSION,
     ABSTRACT      => 'lib/QVD/DB.pm',
     EXE_FILES     => [

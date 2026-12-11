@@ -9,7 +9,6 @@ use QVD::API::REST::Model;
 use QVD::API::REST::JSON;
 use QVD::API::Exception;
 use QVD::API::Action;
-use TryCatch;
 use Mojo::Pg;
 use QVD::Config;
 use QVD::API::LogReport;

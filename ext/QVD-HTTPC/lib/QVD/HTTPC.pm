@@ -497,7 +497,7 @@ reads an HTTP response from the socket
 
 =head1 AUTHOR
 
-Salvador FandiE<ntilde>o (sfandino@yahoo.com).
+The QVD Team E<lt>qvd@qindel.comE<gt>
 
 =head1 COPYRIGHT
 

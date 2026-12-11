@@ -53,5 +53,5 @@ make install DESTDIR=%{buildroot}
 /usr/lib/qvd/bin/qvd-vma-slaveserver-usbip
 
 %changelog
-* Thu Oct 27 2011 juan.zea@qindel.com
+* Thu Oct 27 2011 The QVD Team <qvd@qindel.com>
 - First version

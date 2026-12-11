@@ -43,6 +43,7 @@ os.revision = ${config.os.revision}
 
 ## database connection details
 database.host = localhost
+database.port = 5432
 database.user = qvd
 database.name = qvd
 # database.password =
@@ -152,17 +153,26 @@ command.open_file = xdg-open
 command.sftp-server = /usr/lib/openssh/sftp-server
 @sles-11@command.sftp-server = /usr/lib64/ssh/sftp-server
 @sles-12@command.sftp-server = /usr/lib/ssh/sftp-server
+@sles-15@command.sftp-server = /usr/lib/ssh/sftp-server
 @centos@command.sftp-server = /usr/libexec/openssh/sftp-server
 command.nxagent = /usr/bin/nxagent
 command.nxdiag = ${path.qvd.bin}/nxdiag.pl
 command.x-session = /etc/X11/Xsession
 command.brctl = /sbin/brctl
+@ubuntu-22.04@command.brctl = /usr/sbin/brctl
+@rhel-9@command.brctl = /usr/sbin/brctl
+@rocky-9@command.brctl = /usr/sbin/brctl
+command.bridge = /sbin/bridge
+@ubuntu-22.04@command.bridge = /usr/sbin/bridge
+@rhel-9@command.bridge = /usr/sbin/bridge
+@rocky-9@command.bridge = /usr/sbin/bridge
 command.ifconfig = /sbin/ifconfig
 command.dhcpd = /usr/sbin/dnsmasq
 command.useradd = /usr/sbin/useradd
 command.userdel = /usr/sbin/userdel
 command.groupadd = /usr/sbin/groupadd
 command.groupdel = /usr/sbin/groupdel
+command.chpasswd = /usr/sbin/chpasswd
 command.tar = tar
 command.mkdir = mkdir
 command.cp = cp
@@ -208,6 +218,15 @@ command.version.lxc = 1.1
 @rocky-9@command.lxc-wait = /usr/bin/lxc-wait
 @rocky-9@command.version.lxc = 4.0.12
 
+# LXC bin paths for Rocky Linux 8 (lxc de EPEL 8)
+@rocky-8@command.lxc-destroy = /usr/bin/lxc-destroy
+@rocky-8@command.lxc-console = /usr/bin/lxc-console
+@rocky-8@command.lxc-create = /usr/bin/lxc-create
+@rocky-8@command.lxc-start = /usr/bin/lxc-start
+@rocky-8@command.lxc-stop = /usr/bin/lxc-stop
+@rocky-8@command.lxc-wait = /usr/bin/lxc-wait
+@rocky-8@command.version.lxc = 3.0.4
+
 @sles-11@command.version.lxc = 0.7
 @sles-12@command.version.lxc = 1.0
 command.ebtables = ebtables
@@ -219,6 +238,9 @@ command.xhost.family = si
 command.nxproxy = /usr/bin/nxproxy
 command.btrfs = /sbin/btrfs
 command.ip = /sbin/ip
+@ubuntu-22.04@command.ip = /usr/sbin/ip
+@rhel-9@command.ip = /usr/sbin/ip
+@rocky-9@command.ip = /usr/sbin/ip
 command.x11vnc = /usr/bin/x11vnc
 command.qvd-pulseaudio = ${path.qvd.bin}/pulseaudio
 command.qvd-l7r-slave = ${path.qvd.bin}/qvd-l7r-slave
@@ -329,6 +351,15 @@ client.auto_connect.token =
 ## whether to use SSL in the client↔server communication or not
 client.use_ssl = 1
 client.ssl.use_cert = 0
+# qvd client parameters
+## Enable Audio Redirection
+client.audio.redirect.enable = 0
+## Audio redirection host endpoint
+client.audio.redirect.server = localhost
+## Audtion redirection port endpoint
+client.audio.redirect.port = 4713
+## QVD client usb redirection
+qvd.client.usb.enabled = 0
 
 ### Internal SSL options. These get passed directly to QVD::HTTPC.
 ### See the full list in HTTPC.pm and the documentation in
@@ -463,6 +494,11 @@ client.usb.sudo = 1
 client.usb.usbip.port = 3240
 client.usb.usbip.debug = 0
 client.usb.usbip.log = 0
+client.usb.usbip.reattach_enable = 0
+client.usb.usbip.reattach_socket_path = ~/.qvd/usbipreattach
+
+# Default fallback timezone
+client.timezone.fallback = UTC
 
 # Share all USB devices automatically (most of the time not a good idea)
 client.usb.share_all = 0
@@ -471,6 +507,18 @@ client.usb.share_all = 0
 # Syntax: VID:PID@serial, comma separated. Spaces are allowed. For example:
 # 0441:0012, 1234:5678@12345678
 client.usb.share_list =
+
+# List of USB devices to share with the VM specified by busid.
+# Syntax: A device id as listed in /sys/bus/usb/devices, comma separated. Example: 1-6, 1-7:1.0
+# If client.usb.remote_host is set, devices are imported from that remote usbipd instead of
+# being exported from the local bus.
+client.usb.devid_share_list =
+
+# Remote usbipd host and port. When remote_host is non-empty, all entries in devid_share_list
+# are imported from the remote usbipd running on that host instead of the local USB bus.
+# Leave empty for local USB passthrough (default behaviour).
+client.usb.remote_host =
+client.usb.remote_port = 3240
 
 # QVD Client Slaveclient command
 client.slave.command.qvd-client-slaveclient-usbip=${path.qvd.bin}/qvd-client-slaveclient-usbip
@@ -494,6 +542,11 @@ l7r.address = *
 # l7r.as_user = root
 ## unused!
 l7r.pid_file = ${path.run}/l7r.pid
+## L7R default token expiration in seconds
+l7r.auth.token_expiration_in_sec=86400
+## L7R renew token if existing token will expire in less than the seconds specified
+l7r.auth.token_min_renewal_time_in_sec=120
+
 ## authentication plugins to use. Comma-separated list of alphanumeric words. Example: "ldap, foo_43,default"
 l7r.auth.plugins=
 l7r.auth.plugins.head=
@@ -508,11 +561,18 @@ l7r.loadbalancer.plugin = default
 l7r.loadbalancer.plugin.default.weight.ram = 1
 l7r.loadbalancer.plugin.default.weight.cpu = 1
 l7r.loadbalancer.plugin.default.weight.random = 1
+l7r.loadbalancer.plugin.default.weight.local_host_percentage_increment = 0
 
 l7r.client.cert.require = 0
 
 l7r.options.SSL_version = TLSv1_2:!SSLv3:!SSLv2:!TLSv1
 l7r.options.SSL_cipher_list = HIGH:!aNULL:!MD5:!RC4:!3DES:!DES:!MEDIUM:!LOW:!EXPORT
+
+## SSL cipher list for the API and UP-API hypnotoad listeners (SWEET32, #6120).
+## Same value as l7r.options.SSL_cipher_list; kept per-component so each service
+## can be tuned independently from the WAT.
+api.options.SSL_cipher_list = HIGH:!aNULL:!MD5:!RC4:!3DES:!DES:!MEDIUM:!LOW:!EXPORT
+up.api.options.SSL_cipher_list = HIGH:!aNULL:!MD5:!RC4:!3DES:!DES:!MEDIUM:!LOW:!EXPORT
 
 ## umask for the HKD process
 hkd.user.umask = 0022
@@ -528,6 +588,11 @@ hkd.pid_file = ${path.run}/qvd-hkd.pid
 l7r.as_user = root
 ## path to the l7r PID file
 l7r.pid_file = ${path.run}/qvd-l7r.pid
+
+## Enable QVD internal host counters. Tuning for large installations. This only works as local config (DB configs are ignored)
+l7r.host_counters.enable = 1
+## Num of update retries for host counters. This only works as local config (DB configs are ignored)
+l7r.host_counters.update_retries = 3
 
 # QVD API parameters
 api.url = https://*:443/
@@ -611,7 +676,7 @@ vm.lxc.conf_template = /etc/qvd/templates/lxc.mt
 
 ## COW fs to use with LXC
 vm.lxc.unionfs.type = overlayfs
-@rocky-8.5@vm.lxc.unionfs.type = xfs
+@rocky-9@vm.lxc.unionfs.type = xfs
 @sles-15@vm.lxc.unionfs.type = btrfs
 @sles-12@vm.lxc.unionfs.type = overlayfs
 @sles-11@vm.lxc.unionfs.type = unionfs-fuse
@@ -623,7 +688,7 @@ vm.lxc.unionfs.overlayfs.module.name = overlay
 @ubuntu-16.04.1@vm.lxc.unionfs.overlayfs.module.name = overlayfs
 @sles@vm.lxc.unionfs.overlayfs.module.name = overlayfs
 @sles-15@vm.lxc.unionfs.overlayfs.module.name = btrfs
-@rocky-8.5@vm.lxc.unionfs.overlayfs.module.name = xfs
+@rocky-9@vm.lxc.unionfs.overlayfs.module.name = xfs
 
 # allow LXC DIs to have hooks for customization - disabled by default
 # because they run as root and can do anything on the host
@@ -668,6 +733,10 @@ vm.hypervisor.capture = 0
 ## all VMs will be attached to this interface, which must be a bridge
 ## the DHCP server uses this setting too
 vm.network.bridge = qvdnet
+
+# Default vxlan interface name for multi-node nat
+vm.network.vxlan.iface = qvdvxlan0
+vm.network.vxlan.id = 42
 
 # Default search domain for virtual machines
 vm.network.domain=
@@ -720,6 +789,8 @@ osf.default.is_application = 0
 
 ## so that the VMA exports PULSE_SERVER before xinit invocation and passes the 'media=1' parameter to nxagent
 vma.audio.enable = 0
+## audio server started by the VMA in the VM: pulseaudio or pipewire
+vma.audio.backend = pulseaudio
 ## enables "slave channel" in nxagent
 vma.slave.enable = 0
 ## slave shell to execute to client requests
@@ -809,6 +880,10 @@ vma.default.client.link = adsl
 
 ## unused
 hkd.vm.starting.max = 6
+
+## SSO: nombre del proveedor (QVD::Client::SSO::<Nombre>); vacío = sin SSO
+client.sso.provider =
+
 
 ## Kubernetes API URL
 hkd.vm.kubernetes.api-host-env=KUBERNETES_SERVICE_HOST
@@ -996,6 +1071,11 @@ internal.database.pool.size = 2
 internal.database.pool.connection.delay = 10
 internal.database.pool.connection.retries = 100
 
+## Recovery administrator (batman) password, in plain text, only read by
+## qvd-deploy-db.pl at initial deploy time. If undefined, the factory hash
+## from qvd-init-data.dat is used (the same across all installations).
+# internal.database.deploy.recovery_admin.password =
+
 internal.hkd.stopping.l7rs.timeout = 300
 internal.hkd.stopping.vms.timeout = 300
 internal.hkd.killing.vms.retry.timeout = 100
@@ -1004,6 +1084,7 @@ internal.hkd.agent.ticker.delay = 120
 internal.hkd.agent.command_handler.delay = 60
 internal.hkd.agent.vm_command_handler.delay = 61
 internal.hkd.agent.expiration_monitor.delay = 3600
+internal.hkd.agent.vxlan_monitor.delay = 60
 
 internal.hkd.agent.cluster_monitor.delay = 120
 internal.hkd.agent.cluster_monitor.long_delay = 600

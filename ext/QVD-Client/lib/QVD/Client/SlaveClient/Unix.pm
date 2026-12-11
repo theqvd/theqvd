@@ -109,6 +109,8 @@ sub handle_mount {
 sub handle_usbip {
     my ($self, $device) = @_;
 
+    return $self->handle_usbip_remote($device) if $device =~ /^TCP:/i;
+
     INFO "Starting usbip sharing for device: $device";
 
     my $command_usbip = core_cfg('client.slave.command.qvd-client-slaveclient-usbip');
@@ -152,7 +154,49 @@ sub handle_usbip {
     }
 
     DEBUG "Device exported and data sent to server";
-   
+
+}
+
+sub handle_usbip_remote {
+    my ($self, $device) = @_;
+
+    my ($host, $port, $busid) = $device =~ /^TCP:([^:]+):(\d+)(?::(.+))?$/i
+        or die "Invalid remote USB/IP device spec: $device (expected TCP:host:port[:busid])\n";
+    $busid = '' unless defined $busid;
+
+    INFO "Starting remote usbip sharing for $host:$port" . ($busid ne '' ? " (busid $busid)" : "");
+
+    my $command_usbip = core_cfg('client.slave.command.qvd-client-slaveclient-usbip');
+
+    DEBUG "Requesting protocol switch";
+    my ($code, $msg, $headers, $data) =
+    $self->httpc->make_http_request(POST => '/usbip',
+        headers => [
+            "Authorization: Basic $self->{auth_key}",
+            'Connection: Upgrade',
+            "Upgrade: qvd:usbip/1.0"
+        ]);
+
+    if ($code != HTTP_SWITCHING_PROTOCOLS) {
+        die "Server replied $code $msg $data";
+    }
+
+    DEBUG "Switched protocols. Importing remote device and starting relay...";
+
+    my $sock = $self->{httpc}->{socket};
+    # Perl, by default, sets close_on_exec on all filehandles.
+    # We need to unset it for a file descriptor we're sending to an exec'ed command.
+    my $flags = fcntl $sock, F_GETFD, 0 or die "fcntl F_GETFD: $!";
+    fcntl $sock, F_SETFD, $flags & ~FD_CLOEXEC or die "fcntl F_SETFD: $!";
+    my @cmd = ($command_usbip, 'connect_remote', $host, $port, $busid, fileno $sock);
+
+    my ( $ret, $err_msg, $stdout_buf, $stderr_buf);
+    ( $ret, $err_msg, undef, $stdout_buf, $stderr_buf ) = run ( command => \@cmd );
+    if ( !$ret ) {
+        die "Failed to import remote device $device: $err_msg\n" . join('\n', @$stderr_buf);
+    }
+
+    DEBUG "Remote device imported, relay running";
 }
 
 1;

@@ -91,7 +91,7 @@ sub process_request {
 	next if /^\s*$/;
         if ($logger->is_debug) {
             local $_ = $_;
-            s/(passw(?:or)?d[^=&]*=)[^&]*/$1***/g;
+            s/((?:passw(?:or)?d|token)[^=&]*=|\.key=)[^&]*/$1***/g;
             DEBUG "processing request $_";
         }
 	if (my ($method, $url, $version) = m|^(\w+)\s+(.*?)\s*((?:\bHTTP/\d+\.\d+)?)$|) {
@@ -419,7 +419,7 @@ should be moved to a singleton class.
 
 =head1 AUTHORS
 
-Salvador FandiE<ntilde>o (sfandino@yahoo.com)
+The QVD Team E<lt>qvd@qindel.comE<gt>
 
 =head1 COPYRIGHT
 

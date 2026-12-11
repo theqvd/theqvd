@@ -53,5 +53,5 @@ make install DESTDIR=%{buildroot}
 /usr/lib/qvd/bin/qvd-client-slaveclient-usbip
 
 %changelog
-* Tue Feb 26 2019 juan.zea@qindel.com
+* Tue Feb 26 2019 The QVD Team <qvd@qindel.com>
 - First version

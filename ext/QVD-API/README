@@ -71,7 +71,6 @@ This module requires these other modules and libraries:
     QVD::DB::AclsOverwriteList
     QVD::L7R::LoadBalancer
     Scalar::Util
-    TryCatch
     Try::Tiny
     utf8::all
 

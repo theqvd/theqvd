@@ -5,7 +5,7 @@ use ExtUtils::MakeMaker;
 # the contents of the Makefile that is written.
 WriteMakefile(
     NAME              => 'QVD::Admin4',
-    AUTHOR            => 'QVD Team <qvd@qindel.es>',
+    AUTHOR            => 'The QVD Team <qvd@qindel.com>',
     VERSION	          => '4.0'.$ENV{BUILD_NUMBER},
     ABSTRACT          => 'QVD::Admin4',
     EXE_FILES         => [ 'bin/qa4' ],

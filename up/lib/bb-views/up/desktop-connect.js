@@ -100,12 +100,17 @@ Up.Views.DesktopConnectView = Up.Views.MainView.extend({
         
         var kbLayout = Up.U.getKeyboardLayoutCode(this.desktopSetup.settings.kb_layout.value);
 
+        // #6140: apiUrl may come without explicit port (e.g. https://host/up)
+        var apiLocation = document.createElement('a');
+        apiLocation.href = Up.C.apiUrl;
+        var apiPort = apiLocation.port || (apiLocation.protocol == 'http:' ? '80' : '443');
+
         $('.bb-super-wrapper').css('padding', '0px');
         var template = _.template(
             Up.TPL.spy_desktops, {
                 vmId:  this.model.get('id'),
-                apiHost: Up.C.apiUrl.split("/")[2].split(':')[0],
-                apiPort: Up.C.apiUrl.split("/")[2].split(':')[1],
+                apiHost: apiLocation.hostname,
+                apiPort: apiPort,
                 sid: Up.C.sid,
                 model: this.model,
                 token: this.token,

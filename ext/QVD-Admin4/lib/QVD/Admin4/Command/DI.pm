@@ -16,7 +16,7 @@ sub usage_text {
   
   For example: 
   di new di_type=staging, disk_image=image.tgz, osf_id=10000 (Creates a DI with disk_image 'image.tgz' for osf with id 10000) 
-  di new di_type=docker, disk_image=registry.qindel.com:5000/theqvd/example, osf_id=10000 (Creates a DI from docker registry for osf with id 10000) 
+  di new di_type=docker, disk_image=registry.example.com/theqvd/example, osf_id=10000 (Creates a DI from docker registry for osf with id 10000) 
 
 == GETTING DIs
 

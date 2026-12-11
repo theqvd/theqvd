@@ -32,6 +32,7 @@ use QVD::Config;
 use QVD::Log;
 use QVD::HTTP::Headers qw(header_eq_check);
 use QVD::HTTP::StatusCodes ();
+use QVD::VMA::Audio;
 use Time::HiRes qw(sleep);
 
 $SIG{__WARN__} = sub { WARN "WARN: @_"; };
@@ -53,15 +54,15 @@ my $x11vnc_confirm_cmd = cfg('vma.x11vnc.confirm.command');
 my $x11vnc_extra_args  = cfg('vma.x11vnc.extra_args');
 
 
-my $enable_audio    = cfg('vma.audio.enable');
-my $enable_slave    = cfg('vma.slave.enable');
-my $command_slave   = cfg('vma.slave.command');
-my $enable_printing = cfg('vma.printing.enable');
-my $printing_conf   = cfg('internal.vma.printing.config');
-my $slave_conf      = cfg('internal.vma.slave.config');
-my $nxagent_conf    = cfg('internal.vma.nxagent.config');
-my $pulse_conf      = cfg('internal.vma.pulseaudio.config');
-my $tolerance_checks     = cfg('internal.vma.nxagent.tolerancechecks');
+my $enable_audio      = cfg('vma.audio.enable');
+my $audio_backend     = cfg('vma.audio.backend');
+my $enable_slave      = cfg('vma.slave.enable');
+my $command_slave     = cfg('vma.slave.command');
+my $enable_printing   = cfg('vma.printing.enable');
+my $printing_conf     = cfg('internal.vma.printing.config');
+my $slave_conf        = cfg('internal.vma.slave.config');
+my $nxagent_conf      = cfg('internal.vma.nxagent.config');
+my $tolerance_checks  = cfg('internal.vma.nxagent.tolerancechecks');
 
 my $nxagent_args_extra   = cfg('command.nxagent.args.extra');
 my $x_session_args_extra = cfg('command.x-session.args.extra');
@@ -73,6 +74,7 @@ my $groupadd        = cfg('command.groupadd');
 my $useradd         = cfg('command.useradd');
 my $userdel         = cfg('command.userdel');
 my $groupdel        = cfg('command.groupdel');
+my $chpasswd        = cfg('command.chpasswd');
 my $slaveclient     = cfg('command.slaveclient');
 
 my $mount           = cfg('command.mount');
@@ -259,11 +261,24 @@ sub _become_user {
     }
 
     ($(, $)) = ($gid, join(' ', @groups));
+    # qvd#6159: /run/user/$uid is only created by a logind session. The VMA
+    # starts the X session without PAM, so it does not exist and xfce4
+    # (GTK/dconf) fails with 'Unable to contact settings server'. Create it
+    # while still root, and only announce the user D-Bus if its socket exists
+    # (otherwise the session starts its own with dbus-launch).
+    my $runtime_dir = "/run/user/$uid";
+    unless (-d $runtime_dir) {
+        mkdir '/run/user', 0755;
+        mkdir $runtime_dir, 0700;
+        chown $uid, $gid, $runtime_dir;
+    }
     ($<, $>) = ($uid, $uid);
     $ENV{'HOME'} = $home;
     $ENV{'LOGNAME'} = $user;
     $ENV{'USER'} = $user;
     $ENV{'MAIL'} = '/var/mail/'.$user;
+    $ENV{XDG_RUNTIME_DIR} = $runtime_dir;
+    $ENV{DBUS_SESSION_BUS_ADDRESS} = "unix:path=$runtime_dir/bus" if -S "$runtime_dir/bus";
     chdir $home;
 }
 
@@ -347,9 +362,135 @@ sub _timestamp {
     sprintf("%04d%02d%02d%02d%02d%02d", @t[5, 4, 3, 2, 1, 0]);
 }
 
-sub _provisionate_user {
+# Minimum uid/gid of regular accounts, as defined in /etc/login.defs
+sub _login_defs_min {
+    my $key = shift;
+    my $min = 1000;
+    if (open my $fh, '<', '/etc/login.defs') {
+        while (<$fh>) {
+            $min = $1 if /^\s*\Q$key\E\s+(\d+)\s*$/;
+        }
+        close $fh;
+    }
+    $min;
+}
+
+sub _check_account_name {
+    my ($what, $name) = @_;
+    defined $name and length $name
+        or die "invalid $what name: empty\n";
+    # numeric names are rejected because useradd/groupadd take them as ids
+    $name =~ /[\x00-\x20\x7f:,\/]/ || $name =~ /^-/ || $name =~ /^\d+$/ || $name eq '.' || $name eq '..'
+        and die "invalid $what name\n";
+}
+
+# nobody/nogroup (65534) and the invalid ids (-1, -2) are system ids too
+sub _is_system_id {
+    my ($id, $key) = @_;
+    $id < _login_defs_min($key) or $id == 65534 or $id >= 4294967294;
+}
+
+# A group is acceptable if it is not a system group or if it is one
+# of the groups configured locally in vma.user.default.groups
+sub _check_group_allowed {
+    my $group = shift;
+    _check_account_name(group => $group);
+    my $gid = (getgrnam $group)[2];
+    return unless defined $gid;
+    return unless _is_system_id($gid, 'GID_MIN');
+    return if grep $_ eq $group, split /\s*,\s*/, ($default_user_groups // '');
+    die "group '$group' is a system group\n";
+}
+
+sub _check_regular_user {
+    my $user = shift;
+    my $uid = (getpwnam $user)[2];
+    defined $uid and _is_system_id($uid, 'UID_MIN')
+        and die "refusing to provision system account '$user'\n";
+}
+
+sub _check_provision_params {
     my %props = @_;
     my $user = $props{'qvd.vm.user.name'};
+
+    _check_account_name(user => $user);
+    _check_regular_user($user);
+
+    my $passwd = $props{'qvd.vm.user.passwd'};
+    defined $passwd and $passwd =~ /[\n\r\0]/
+        and die "invalid password for user '$user'\n";
+
+    my $uid = $props{'qvd.vm.user.uid'};
+    if (defined $uid and length $uid) {
+        $uid =~ /^\d+$/ and !_is_system_id($uid, 'UID_MIN')
+            or die "invalid uid '$uid' for user '$user'\n";
+    }
+    my $gid = $props{'qvd.vm.user.gid'};
+    if (defined $gid and length $gid) {
+        $gid =~ /^\d+$/ and !_is_system_id($gid, 'GID_MIN')
+            or die "invalid gid '$gid' for user '$user'\n";
+    }
+
+    _check_group_allowed($props{'qvd.vm.user.group'} // $user);
+    my $groups = $props{'qvd.vm.user.groups'} // '';
+    $groups =~ s/\s//g;
+    _check_group_allowed($_) for grep length, split /,/, $groups;
+
+    my $home = $props{'qvd.vm.user.home'};
+    $home =~ m{^/} and $home !~ /[\x00-\x1f\x7f:]/ and $home !~ m{(?:^|/)\.\.(?:/|$)}
+        or die "invalid home directory for user '$user'\n";
+}
+
+# Sets the password feeding chpasswd through stdin, without a shell
+sub _set_password {
+    my ($user, $passwd) = @_;
+    local $SIG{PIPE} = 'IGNORE';
+    local $SIG{CHLD} = 'DEFAULT';
+    my $pid = open(my $fh, '|-') // die "fork failed: $!\n";
+    unless ($pid) {
+        exec { $chpasswd } $chpasswd;
+        POSIX::_exit(127);
+    }
+    print {$fh} "$user:$passwd\n";
+    close $fh;
+}
+
+# The user has just been created with other ids than the owner of its
+# already existing home: give it the files of the old owner. Only the
+# files of the old ids change, and the home is not walked when the ids
+# match. The user has no processes yet, and symlinks are not followed.
+sub _adopt_home {
+    my ($user, $home, $old_uid, $old_gid) = @_;
+    my ($uid, $gid) = (getpwnam $user)[2, 3];
+    return if $uid == $old_uid and $gid == $old_gid;
+    INFO "giving the files of uid $old_uid gid $old_gid in home '$home' to user '$user' (uid $uid gid $gid)";
+    my $dev = (lstat $home)[0];
+    my $errors = 0;
+    require File::Find;
+    File::Find::find({ no_chdir => 1, wanted => sub {
+        my ($d, $u, $g) = (lstat $_)[0, 4, 5];
+        defined $d or return;
+        if ($d != $dev) {   # do not cross into other file systems
+            $File::Find::prune = 1;
+            return;
+        }
+        my $nu = $u == $old_uid ? $uid : $u;
+        my $ng = $g == $old_gid ? $gid : $g;
+        return if $nu == $u and $ng == $g;
+        POSIX::lchown($nu, $ng, $_) or $errors++;
+    } }, $home);
+    WARN "unable to change the owner of $errors files in home '$home'" if $errors;
+}
+
+sub _provisionate_user {
+    my %props = _fill_props(@_);
+    # keep the slave key out of the provisioning hooks command line
+    delete $props{'qvd.slave.key'};
+
+    _check_provision_params(%props);
+
+    my $user = $props{'qvd.vm.user.name'};
+    my $passwd = $props{'qvd.vm.user.passwd'};
     my $uid = $props{'qvd.vm.user.uid'};
     my $gid = $props{'qvd.vm.user.gid'};
     my $group = $props{'qvd.vm.user.group'} // $user;
@@ -361,7 +502,7 @@ sub _provisionate_user {
     unless (-d $user_home) {
         DEBUG "user home does not exist yet";
         _save_nxagent_state('provisioning');
-        unless (_call_provisioning_hook(mount_home => @_)) {
+        unless (_call_provisioning_hook(mount_home => %props)) {
             DEBUG "no custom provisioning for mount_home";
             if (length $home_drive and -e $home_drive) {
                 my $root_dev = (stat '/')[0];
@@ -387,17 +528,34 @@ sub _provisionate_user {
 
     unless (getpwnam($user)) {
         _save_nxagent_state('provisioning');
-        if (_call_provisioning_hook(add_user => @_)) {
-            _call_provisioning_hook(after_add_user => @_);
+        if (_call_provisioning_hook(add_user => %props)) {
+            _call_provisioning_hook(after_add_user => %props);
         }
         else {
             eval {
-                my @group_args;
-                push @group_args, (-g => $gid) if defined $gid;
-                push @group_args, $group;
-                DEBUG "executing $groupadd => @group_args";
-                unless (system($groupadd => @group_args) == 0) {
-                    WARN "provisioning of group '$group' failed\n";
+                # A persistent home can outlive the user (new overlay or
+                # new DI). Without an uid from the authentication, take
+                # the ids of its owner when they are free in the DI so
+                # that the user keeps access to its files.
+                my ($home_uid, $home_gid);
+                if (!$uid and my @st = lstat $user_home) {
+                    ($home_uid, $home_gid) = @st[4, 5]
+                        if -d _ and $st[4] != 0 and $st[4] != 65534;
+                }
+
+                unless (getgrnam($group)) {
+                    my @group_args;
+                    if (defined $gid) {
+                        push @group_args, (-g => $gid);
+                    }
+                    elsif (defined $home_gid and $home_gid != 65534 and !defined getgrgid($home_gid)) {
+                        push @group_args, (-g => $home_gid);
+                    }
+                    push @group_args, '--', $group;
+                    DEBUG "executing $groupadd => @group_args";
+                    unless (system($groupadd => @group_args) == 0) {
+                        WARN "provisioning of group '$group' failed\n";
+                    }
                 }
 
                 my @user_args = ( '-m',              ## create home
@@ -406,23 +564,41 @@ sub _provisionate_user {
                                   '-s', $user_shell, ## shell
                                 );
                 push @user_args, -G => $groups if length $groups;
-                push @user_args, -u => $uid if $uid;
-                push @user_args, $user;
+                if ($uid) {
+                    push @user_args, -u => $uid;
+                }
+                elsif (defined $home_uid and !defined getpwuid($home_uid)) {
+                    INFO "home '$user_home' already exists, creating user '$user' with its owner uid $home_uid";
+                    push @user_args, -u => $home_uid;
+                }
+                push @user_args, '--', $user;
 
                 DEBUG "executing $useradd => @user_args";
                 system $useradd => @user_args and die "provisioning of user '$user' failed\n";
 
-                _call_provisioning_hook(after_add_user => @_);
+                _adopt_home($user, $user_home, $home_uid, $home_gid) if defined $home_uid;
+
+                _call_provisioning_hook(after_add_user => %props);
             };
             if ($@) {
                 # clean up, do not left the system in an inconsistent state
                 DEBUG "deleting user $user";
-                system $userdel => '-rf', $user and WARN "'$userdel -rf $user' failed";
+                system $userdel => '-rf', '--', $user and WARN "'$userdel -rf $user' failed";
                 DEBUG "deleting group $user";
-                system $groupdel => $user and WARN "'$groupdel $user' failed";
+                system $groupdel => '--', $user and WARN "'$groupdel $user' failed";
                 die $@;
             }
         }
+    }
+        # Update the password if defined and non-empty
+    if (defined $passwd && $passwd ne '') {
+        DEBUG "updating password for user $user";
+        _check_regular_user($user);
+        _set_password($user, $passwd) or do {
+            my $msg = "failed to update password for user $user (chpasswd exit status " . ($? >> 8) . ")";
+            ERROR $msg;
+            die "$msg\n";
+        };
     }
 }
 
@@ -468,9 +644,11 @@ sub _umount_remote_shares {
 }
 
 sub _fork_monitor {
+    my $on_user_ready = shift;
     my %props = _fill_props(@_);
     my $log = _open_log('nxagent');
     my $logfd = fileno $log;
+
     select $log;
     $| = 1;
 
@@ -480,10 +658,7 @@ sub _fork_monitor {
 
     $SIG{CHLD} = 'IGNORE';
     my $pid = fork;
-    my $pulse_proc;
     
-    my $enable_audio_compression = $props{'qvd.client.audio.compression.enable'} // 0;
-
     if (!$pid) {
         defined $pid or die "Unable to start monitor, fork failed: $!\n";
         undef $SIG{CHLD};
@@ -507,6 +682,7 @@ sub _fork_monitor {
                 eval {
                     POSIX::dup2(1, 2); # equivalent to shell 2>&1
                     _provisionate_user(%props);
+                    $on_user_ready->();
                     _call_action_hook(connect => %props);
                     _make_nxagent_config(%props);
 
@@ -543,7 +719,13 @@ sub _fork_monitor {
                         my $state = lc $1;
                         if ($state eq 'suspended') {
                             _umount_remote_shares($props{'qvd.vm.user.home'});
-                            _suspend_pulseaudio($pulse_proc, $props{'qvd.vm.user.name'});
+                            my $audio = QVD::VMA::Audio->new(
+                                user        => $props{'qvd.vm.user.name'},
+                                user_id     => $props{'qvd.vm.user.uid'},
+                                compression => $props{'qvd.client.audio.compression.enable'},
+                                backend     => $audio_backend,
+                            );
+                            $audio->suspend() if $enable_audio;
                         }
                         DEBUG "Session $state, calling hooks";
                         _save_nxagent_state_and_call_hook $state;
@@ -552,14 +734,25 @@ sub _fork_monitor {
                         my $state = lc $1;
                         if ($state eq 'suspended') {
                             _umount_remote_shares($props{'qvd.vm.user.home'});
-                            _suspend_pulseaudio($pulse_proc, $props{'qvd.vm.user.name'});
+                            my $audio = QVD::VMA::Audio->new(
+                                user        => $props{'qvd.vm.user.name'},
+                                user_id     => $props{'qvd.vm.user.uid'}, 
+                                compression => $props{'qvd.client.audio.compression.enable'},
+                                backend     => $audio_backend,
+                            );
+                            $audio->suspend() if $enable_audio;
                         }
                         DEBUG "Session $state, calling hooks";
                         _save_nxagent_state_and_call_hook $state;
     
                         if ( $state =~ /term|abort|suspend/i ) {
-                            _stop_process($pulse_proc, "PulseAudio");
-                            undef $pulse_proc;
+                            my $audio = QVD::VMA::Audio->new(
+                                user        => $props{'qvd.vm.user.name'}, 
+                                user_id     => $props{'qvd.vm.user.uid'},
+                                compression => $props{'qvd.client.audio.compression.enable'},
+                                backend     => $audio_backend,
+                            );
+                            $audio->stop() if $enable_audio;
                         }
                     }
                     when (/Listening to slave connections on port '(?:tcp:\w+:)?(\d+)'/) {
@@ -576,66 +769,41 @@ sub _fork_monitor {
                         }
                     }
                     when (/Listening to multimedia connections on port '(?:tcp:\w+:)?(\d+)'/ ) {
-                        my $pa_port = $1;
-                        DEBUG "Multimedia channel opened on port $pa_port";
+                        my $audio_port = $1;
+                        DEBUG "Multimedia channel opened on port $audio_port";
 
                         if ( $enable_audio ) {
-                            if ( $pulse_proc ) {
-                                my @sink_args = ("sink_name=QVD_Audio", "server=tcp:127.0.0.1:$pa_port", "sink=\@DEFAULT_SINK\@");
-                                my @source_args = ("source_name=QVD_Microphone", "server=tcp:127.0.0.1:$pa_port");
+                            my $audio = QVD::VMA::Audio->new(
+                                port        => $audio_port, 
+                                user        => $props{'qvd.vm.user.name'},
+                                user_id     => $props{'qvd.vm.user.uid'}, 
+                                compression => $props{'qvd.client.audio.compression.enable'},
+                                backend     => $audio_backend,
+                            );
 
-                                if ( $enable_audio_compression ) {
-                                    DEBUG "Audio compression enabled, using compression for the audio sink";
-                                    push @sink_args, "compression=opus";
-                                }
-
-                                DEBUG "PulseAudio already running under pid $pulse_proc, reestablishing channel";
-                                _bgrun({user => $props{'qvd.vm.user.name'}}, "pacmd", "load-module", "module-tunnel-sink-new", @sink_args);
-                                _bgrun({user => $props{'qvd.vm.user.name'}}, "pacmd", "load-module", "module-tunnel-source-new", @source_args);
+                            my $audio_status = $audio->status();
+            
+                            if ($audio_status eq 'running') {
+                                 INFO "$audio_backend was running, resuming";
+                                 $audio->resume();
                             } else {
-                                DEBUG "PulseAudio not running, starting " . ($enable_audio_compression ? "with compression" : "");
-                                $pulse_proc = _start_pulseaudio($pa_port, $props{'qvd.vm.user.name'}, $enable_audio_compression);
+                                 INFO "Starting $audio_backend for the first time";
+                                 $audio->start();
                             }
                         }
                     }
                 }
                 print $line;
 
-                if ( $pulse_proc ) {
-                    my $ret = waitpid($pulse_proc, WNOHANG );
-
-                    if ( $ret ) {
-                        undef $pulse_proc;
-                        ERROR "PulseAudio terminated with code " . ($? >> 8);
-                    }
-                }
-            }
             print "out closed";
-
-            if ($pulse_proc) {
-                INFO "Stopping PulseAudio with pid $pulse_proc";
-                kill 'TERM', $pulse_proc;
-                my $tries = 10;
-                my $killed;
-                while($tries > 0 && (!$killed || $killed <= 0)) {
-                    $killed = waitpid($pulse_proc, WNOHANG);
-                    break if $killed;
-                    $tries--;
-                }
-
-                if (!$killed) {
-                    WARN "PulseAudio did not exit, terminating forcefully";
-                    kill 'KILL', $pulse_proc;
-                    waitpid($pulse_proc, 0);
-               }
             }
 
-        };
         if ( $@ ) {
             ERROR "Error in VMA monitor: $@";
         }
 
         _delete_nxagent_state_and_pid_and_call_hook;
+        };
     }
 }
 
@@ -696,11 +864,11 @@ sub _stop_session {
 }
 
 sub _save_slave_config {
-    my %args = @_;
+    my $slave_key = shift;
     my $tmp = "$slave_conf.tmp";
-    open my $fh, '>', $tmp or die "Unable to save printing configuration to $tmp";
-    print $fh $args{'qvd.slave.key'};
-    close $fh or die "Unable to write printing configuration to $tmp";
+    open my $fh, '>', $tmp or die "Unable to save slave key to $tmp";
+    print $fh $slave_key;
+    close $fh or die "Unable to write slave key to $tmp";
     rename $tmp, $slave_conf or die "Unable to write slave key to $slave_conf";
 }
 
@@ -758,17 +926,25 @@ sub _start_session {
     my (%props) = _fill_props @_;
     DEBUG "starting session in state $state, pid $pid";
 
-    if ( cfg('vma.apps.desktop_icons.enable') ) {
-        _start_desktop_app_icons( $props{'auth_token'}, $props{'host_address'}, $props{'qvd.vm.user.name'} );
-    }
+    # The token is only needed for the desktop icons, keep it out of the
+    # hooks command line. The icons are created once the user exists.
+    my $auth_token = delete $props{'auth_token'};
+    # The slave key is only needed by the slave server, keep it out of
+    # the hooks command line too.
+    my $slave_key = delete $props{'qvd.slave.key'};
+    my $start_icons = sub {
+        _start_desktop_app_icons( $auth_token, $props{'host_address'}, $props{'qvd.vm.user.name'} )
+            if cfg('vma.apps.desktop_icons.enable');
+    };
 
     given ($state) {
         when ('suspended') {
             _call_action_hook(pre_connect => %props);
+            $start_icons->();
             DEBUG "awaking nxagent";
-            _save_slave_config(%props);
+            _save_slave_config($slave_key);
             _save_printing_config(%props);
-	    _set_timezone(%props);
+	        _set_timezone(%props);
             _save_nxagent_state_and_call_hook 'initiating';
             _make_nxagent_config(%props);
             kill HUP => $pid;
@@ -781,11 +957,11 @@ sub _start_session {
         }
         when ('stopped') {
             _call_action_hook(pre_connect => %props);
-            _save_slave_config(%props);
+            _save_slave_config($slave_key);
             _save_printing_config(%props);
-	    _set_timezone(%props);
+	        _set_timezone(%props);
             DEBUG "Forking monitor";
-            _fork_monitor(%props);
+            _fork_monitor($start_icons, %props);
         }
         default {
             die "Unable to start/resume X session in state $_, try again in a few minutes\n";
@@ -892,76 +1068,9 @@ sub _start_usbip {
            ERROR "Error while setting up USBIP: $@";
        }
    }
-
 }
 
-sub _start_pulseaudio {
-    my ($port, $user, $compression) = @_;
-    my $proc;
-
-    INFO "Starting PulseAudio on port $port, user $user";
-
-    # Make sure that we don't break the session if something goes wrong here.
-    eval {
-        my ($buf, $ofh, $ifh);
-        my $packaged_pulse_conf = cfg('path.qvd.etc') . "/pulse/default.pa";
-
-        DEBUG "Reading $packaged_pulse_conf";
-        if (!open($ifh, '<', $packaged_pulse_conf) ) {
-            ERROR "Failed to open $packaged_pulse_conf: $!";
-            return undef;
-        }
-
-        local $/;
-        undef $/;
-        $buf = <$ifh>;
-        close $ifh;
-
-        DEBUG "Writing $pulse_conf";
-        if (!open($ofh, '>', $pulse_conf)) {
-            ERROR "Failed to create $pulse_conf: $!";
-            return undef;
-        }
-
-        print $ofh "$buf\n";
-        print $ofh "load-module module-tunnel-sink-new sink_name=QVD_Audio " .
-                   "server=tcp:127.0.0.1:$port sink=\@DEFAULT_SINK\@";
-        if ( $compression ) {
-            print $ofh " compression=opus";
-            DEBUG "Audio compression enabled";
-        }
-
-        # Load pulseaudio module for input sound (microphone).
-        print $ofh "\n";
-        print $ofh "load-module module-tunnel-source-new source_name=QVD_Microphone " .
-                   "server=tcp:127.0.0.1:$port";
-
-        print $ofh "\n";
-        close $ofh;
-
-        my @cmd = (cfg('path.qvd.bin') . "/pulseaudio",
-                   "-vv", "--log-target=file:/tmp/qvd-pulseaudio-$user.log",
-                   "-n", "-F", $pulse_conf, "--exit-idle-time", "-1");
-
-        INFO "Executing PulseAudio";
-        DEBUG "Arguments: " . join(' ', @cmd);
-
-        $proc = _bgrun({ user => $user }, @cmd);
-
-        if (!$proc) {
-            ERROR "Failed to start pulseaudio: $!";
-            return undef;
-        }
-    };
-    if ( $@ ) {
-        ERROR "Error while starting PulseAudio: $@";
-        return undef;
-    }
-
-    return $proc;
-}
-
-sub _start_desktop_app_icons {
+ sub _start_desktop_app_icons {
     my ($token, $host, $user) = @_;
 
     if (!$token) {
@@ -974,9 +1083,11 @@ sub _start_desktop_app_icons {
         return;
     }
 
-    INFO "Starting icon creation for user $user. Server is $host; token is $token";
+    INFO "Starting icon creation for user $user. Server is $host";
 
-    my $proc = _bgrun({ user => $user }, $qvd_client, "--token", $token, "--host", $host, "--ssl-errors=continue", "--create-icons");
+    # the token is passed through stdin so that it does not show in the
+    # command line of the process
+    my $proc = _bgrun({ user => $user, stdin => "$token\n" }, $qvd_client, "--token-file", "-", "--host", $host, "--ssl-errors=continue", "--create-icons");
     if (!$proc) {
         ERROR "Failed to run $qvd_client";
     }
@@ -985,26 +1096,27 @@ sub _start_desktop_app_icons {
 }
 
 sub _stop_process {
-    my ($pid, $name) = @_;
-    return unless ($pid);
+    my (@pids, $name) = @_;
+    return unless (@pids);
 
     my $tries = 10;
     my $killed;
 
-    INFO "Stopping $name with pid $pid";
-    kill 'TERM', $pid;
+    foreach my $pid (@pids) {
+        INFO "Stopping $name with pid $pid";
+        kill 'TERM', $pid;
 
-    while($tries-- > 0) {
-        $killed = waitpid($pid, WNOHANG);
-        break if $killed;
+        while($tries-- > 0) {
+            $killed = waitpid($pid, WNOHANG);
+            last if $killed;
+        }
+
+        if (!$killed) {
+            WARN "$name did not exit, terminating forcefully";
+            kill 'KILL', $pid;
+            waitpid($pid, 0);
+        }
     }
-
-    if (!$killed) {
-        WARN "$name did not exit, terminating forcefully";
-        kill 'KILL', $pid;
-        waitpid($pid, 0);
-    }
-
 }
 
 sub _set_timezone {
@@ -1027,7 +1139,7 @@ sub SimpleRPC_x_state {
 }
 
 sub SimpleRPC_poweroff {
-    my $self=shift;
+    my $self=shift; # remove the first argument from @_ (the object QVD::VMA::Impl)
     my $httpd=shift;
     INFO "shutting system down";
     _poweroff;
@@ -1044,15 +1156,28 @@ sub SimpleRPC_x_stop {
     _stop_session;
 }
 
+# The session token is only used in the VM to create the desktop icons, the
+# L7R asks before x_start so that it does not send it when it is not needed
+sub SimpleRPC_needs_auth_token {
+    cfg('vma.apps.desktop_icons.enable') ? 1 : 0;
+}
+
 sub SimpleRPC_x_start {
-    my $self = shift;
+    my $self = shift; # remove the first argument from @_ (the object QVD::VMA::Impl)
     INFO "starting/resuming X session";
     _start_session(@_);
 }
 
 sub SimpleRPC_expire {
+    my $self = shift; # remove the first argument from @_ (the object QVD::VMA::Impl)
     INFO "VM DI has expired";
     _expire(@_);
+}
+
+sub SimpleRPC_provision_user {
+    my $self = shift; # remove the first argument from @_ (the object QVD::VMA::Impl)
+    _provisionate_user(@_);
+    'provision_user';
 }
 
 sub HTTP_vnc_connect {
@@ -1067,32 +1192,44 @@ sub _bgrun {
     local $SIG{CHLD};
     undef $SIG{CHLD};
 
-    DEBUG sprintf("_bgrun: opts=%s; command=%s", join(',', %$opts), join(' ', @cmd));
+    DEBUG sprintf("_bgrun: user=%s; command=%s", $opts->{user} // '', join(' ', @cmd));
+
+    my ($stdin_r, $stdin_w);
+    if ( defined $opts->{stdin} ) {
+        pipe($stdin_r, $stdin_w) or die "pipe failed: $!";
+    }
 
     my $pid = fork();
+    die "Fork failed: $!" unless (defined $pid);
     if ( !$pid ) {
-        die "Fork failed: $!" unless (defined $pid);
-        if ( $opts->{user} ) {
-            _become_user($opts->{user});
-            _set_environment();
-        }
+        # the child must never get back into the VMA code
+        eval {
+            if ( $stdin_r ) {
+                close $stdin_w;
+                open(STDIN, '<&', $stdin_r) or die "Can't redirect stdin: $!";
+                close $stdin_r;
+            }
+            if ( $opts->{user} ) {
+                _become_user($opts->{user});
+                _set_environment();
+            }
 
-        exec(@cmd) or POSIX::exit(1);
+            exec(@cmd) or die "Can't exec $cmd[0]: $!";
+        };
+        ERROR "_bgrun: $@";
+        POSIX::_exit(1);
     } else {
+        if ( $stdin_w ) {
+            # the data is small enough to fit in the pipe buffer, so
+            # writing it does not block even if the child never reads it
+            close $stdin_r;
+            local $SIG{PIPE} = 'IGNORE';
+            print {$stdin_w} $opts->{stdin};
+            close $stdin_w;
+        }
         return $pid;
     }
 
-}
-
-sub _suspend_pulseaudio {
-    my ($pid, $user) = @_;
-    if ( $pid ) {
-        DEBUG "Suspending PulseAudio for user $user";
-        _bgrun({user => $user}, "pacmd", "unload-module", "module-tunnel-sink-new");
-        _bgrun({user => $user}, "pacmd", "unload-module", "module-tunnel-source-new");
-    } else {
-        DEBUG "PulseAudio not running, not suspending";
-    }
 }
 
 sub _run {
@@ -1154,9 +1291,7 @@ It can be used to check that the VM and VMA are up.
 
 =item x_state
 
-Returns the current state of the VMA/nxagent. See
-L<https://intranet.qindel.com/trac/QVD/wiki/NxagentStates> for
-a description of the acceptable states.
+Returns the current state of the VMA/nxagent.
 
 =item poweroff
 
@@ -1174,18 +1309,17 @@ Asks the nxagent to stop itself.
 
 Runs the provisioning tasks and starts the nxagent.
 
+=item needs_auth_token
+
+Returns 1 if the VMA needs the user session token in x_start (only to
+create the desktop icons) and 0 otherwise.
+
 =back
 
 =head1 AUTHORS
 
-Salvador FandiE<ntilde>o (sfandino@yahoo.com)
-
-Joni Salonen
+The QVD Team E<lt>qvd@qindel.comE<gt>
 
 =head1 COPYRIGHT
 
 Copyright 2009-2010 by Qindel Formacion y Servicios S.L.
-
-This program is free software; you can redistribute it and/or modify it
-under the terms of the GNU GPL version 3 as published by the Free
-Software Foundation.

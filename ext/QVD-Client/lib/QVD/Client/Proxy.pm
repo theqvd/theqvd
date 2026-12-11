@@ -5,6 +5,7 @@ use warnings;
 use 5.010;
 
 use Crypt::OpenSSL::X509;
+use Fcntl qw(O_WRONLY O_CREAT O_EXCL);
 use File::Path 'make_path';
 use File::Spec;
 use Socket qw(IPPROTO_TCP TCP_NODELAY);
@@ -505,6 +506,11 @@ sub _parse_flags {
         $const =~ s/^\s+//;
         $const =~ s/\s+$//;
 
+        unless ($const =~ /^\w+$/) {
+            ERROR "Rejecting unsafe constant name '$const' in flags for $module";
+            next;
+        }
+
         DEBUG "Checking constant $const";
         my $func_defined = eval "use ${module}; defined &${module}::${const}";
         if ( $@ ) {
@@ -666,6 +672,7 @@ sub connect_to_vm {
     my %o = (
         id                              => $opts->{id},
         'qvd.client.keyboard'           => $opts->{keyboard},
+        'qvd.client.timezone'           => $opts->{timezone},
         'qvd.client.os'                 => $NX_OS,
         'qvd.client.link'               => $opts->{link},
         'qvd.client.nxagent.extra_args' => $opts->{extra_args},
@@ -710,7 +717,7 @@ sub connect_to_vm {
         my ($code, $msg, $headers, $body) = $httpc->read_http_response;
         DEBUG("Response: $code/$msg");
 	foreach my $hdr (@$headers) {
-		DEBUG("Header: $hdr");
+		DEBUG("Header: " . ($hdr =~ /^X-QVD-Slave-Key\s*:/i ? 'X-QVD-Slave-Key: ***' : $hdr));
 	}
         DEBUG("Body: $body") if (defined $body);
 
@@ -720,11 +727,16 @@ sub connect_to_vm {
             if (my ($key) = header_lookup($headers, 'X-QVD-Slave-Key')) {
                 $cli->proxy_slave_key($key) if $cli->can('proxy_slave_key');
                 my $slave_key_file = $QVD::Client::App::user_dir.'/slave-key'; 
-                if (open(my $fh, '>', $slave_key_file)) {
-                    print $fh $key;
-                    close $fh;
-                } else {
+                # write a new 0600 file and rename it, older clients left it
+                # world readable
+                my $tmp = "$slave_key_file.$$";
+                my $fh;
+                unless ( sysopen($fh, $tmp, O_WRONLY|O_CREAT|O_EXCL, 0600)
+                         and print($fh $key)
+                         and close($fh)
+                         and rename($tmp, $slave_key_file) ) {
                     WARN "Unable to save key used for slave connections: $^E";
+                    unlink $tmp;
                 }
             }
             $self->_run($httpc, %$opts);
@@ -945,104 +957,105 @@ sub _run {
                 $pa_proc = Proc::Background->new(@pa) or
                 WARN("Pulseaudio failed to start, ignoring error");
             } else {
-                # Linux
+		# Linux
                 $self->{audio_port} = $self->_allocate_port;
                 $self->{audio_secondary_port} = $self->_allocate_port;
 
                 INFO "Sound enabled, running on Linux";
                 DEBUG "Primary audio port " . $self->{audio_port};
                 DEBUG "Secondary audio port " . $self->{audio_secondary_port};
-    
+
                 $syspa = QVD::Client::PulseAudio->new();
-    
+
                 DEBUG "Checking system PulseAudio";
-    
-                if (! $syspa->is_running ) {
-                    # Since every current Linux distro uses PA, supporting systems
-                    # without it seems unnecessary and would need testing.
-                    #
-                    # For now, we don't handle this scenario, though QVDPA could
-                    # probably deal with it.
 
-                    #$cli->proxy_alert( level   => 'error',
-                    #                   message => $self->_t("PulseAudio is not running. Sound will not work." ));
-                    INFO "The local pulseaudio system is not running, I'm going to use my own pulseaudio with compression.";
-
+                if ( $self->{redirect_audio} ) {
+                    INFO "Audio redirection enabled, server: $self->{redirect_audio_server}, port: $self->{redirect_audio_port}";
+                    INFO "Starting local pulseaudio with compression for redirection";
                     $qvd_pa = QVD::Client::PulseAudio->start(
                     env_func => sub { $self->{client_delegate}->proxy_set_environment(@_) }
                     );
 
-                    if ( $self->{redirect_audio} ) {
-                        INFO "Redirecting sound to server:  $self->{redirect_audio_server}, port: $self->{redirect_audio_port}";
-                        $qvd_pa->load_module("module-tunnel-sink-new",
-                            "server=" . $self->{redirect_audio_server} . ":" . $self->{redirect_audio_port},
-                            "sink_name=Thinclient");
-                    }
-
                     $qvd_pa->load_module("module-native-protocol-tcp",
                         "auth-anonymous=1", "listen=127.0.0.1", "port=" . $self->{audio_port});
                     $qvd_pa->load_module("module-tunnel-sink-new",
-                           "sink_name=QVD", "server=tcp:127.0.0.1:" . $self->{audio_secondary_port},
-                           "sink=\@DEFAULT_SINK\@");
-
+                            "sink_name=QVD", "server=tcp:" . $self->{redirect_audio_server} . ":" . $self->{redirect_audio_port},
+                            "sink=\@DEFAULT_SINK\@");
+		    $qvd_pa->load_module("module-tunnel-source-new",
+                            "source_name=QVD_Microphone", "server=tcp:" . $self->{redirect_audio_server} . ":" . $self->{redirect_audio_port},
+                            "source=\@DEFAULT_SOURCE\@");
                 } else {
-                    # System PulseAudio is running
+                    if (! $syspa->is_running ) {
+                        # Since every current Linux distro uses PA, supporting systems
+                        # without it seems unnecessary and would need testing.
+                        #
+                        # For now, we don't handle this scenario, though QVDPA could
+                        # probably deal with it.
 
-                    if ( $self->{compress_audio} ) {
-                        DEBUG "Checking whether system PA supports Opus";
+                        #$cli->proxy_alert( level   => 'error',
+                        #                   message => $self->_t("PulseAudio is not running. Sound will not work." ));
+                        INFO "The local pulseaudio system is not running, I'm going to use my own pulseaudio with compression.";
 
-                        if ( $syspa->is_opus_supported ) {
-                            INFO "System PA supports Opus, setting it up";
-                            $modnum = $syspa->load_module("module-native-protocol-tcp",
-                                "auth-anoymous=1", "listen=127.0.0.1", "port=" . $self->{audio_port});
-                        } elsif ( $syspa->is_qvd_pulseaudio_installed() ) {
-                            # Chain our own PA
-                            INFO "System PA does not support Opus, chaining QVDPA";
-                            DEBUG "Setting up native protocol on local PA";
-                            $modnum = $syspa->load_module("module-native-protocol-tcp",
-                                "auth-anonymous=1",
-                                "listen=127.0.0.1",
-                                "port=" . $self->{audio_secondary_port});
-        
-                            $qvd_pa = QVD::Client::PulseAudio->start(
-                                env_func => sub { $self->{client_delegate}->proxy_set_environment(@_) }
-                            );
+                        $qvd_pa = QVD::Client::PulseAudio->start(
+                        env_func => sub { $self->{client_delegate}->proxy_set_environment(@_) }
+                        );
 
-                            if ( $self->{redirect_audio} ) {
-                               INFO "Redirecting sound to server:  $self->{redirect_audio_server}, port: $self->{redirect_audio_port}";
-                               $qvd_pa->load_module("module-tunnel-sink-new",
-                                   "server=" . $self->{redirect_audio_server} . ":" . $self->{redirect_audio_port}, 
-                                   "sink_name=Thinclient");
-                            }
-        
-                            $qvd_pa->load_module("module-native-protocol-tcp",
-                                "auth-anonymous=1", "listen=127.0.0.1", "port=" . $self->{audio_port});
-                            $qvd_pa->load_module("module-tunnel-sink-new",
-                                "sink_name=QVD", "server=tcp:127.0.0.1:" . $self->{audio_secondary_port},
-                                "sink=\@DEFAULT_SINK\@");
-                        } else {
-                            $cli->proxy_alert( level   => 'error',
-                                               message => $self->_t("Cannot start a pulseaudio with opus compression enabled.\n" .
-                                                          "The system pulseaudio does not support compression, and qvd-pulseaudio is not installed.\n\n". 
-                                                          "Falling back to uncompressed audio.\n" .
-                                                          "Bandwidth usage will be high. Usage of qvd-pulseaudio is highly recommended." ));
+                        $qvd_pa->load_module("module-native-protocol-tcp",
+                            "auth-anonymous=1", "listen=127.0.0.1", "port=" . $self->{audio_port});
+                        $qvd_pa->load_module("module-tunnel-sink-new",
+                            "sink_name=QVD", "server=tcp:127.0.0.1:" . $self->{audio_secondary_port},
+                            "sink=\@DEFAULT_SINK\@");
 
-                            $modnum = $syspa->load_module("module-native-protocol-tcp",
-                                        "auth-anonymous=1", "listen=127.0.0.1", "port=" . $self->{audio_port});
-                        }
                     } else {
-                        $cli->proxy_alert( level   => 'warning',
-                                           message => $self->_t("Audio compression has been disabled by the user\n".
-                                                      "Bandwidth usage will be high. Usage of qvd-pulseaudio is higly recommended."));
+                        # System PulseAudio is running
+                        if ( $self->{compress_audio} ) {
+                            DEBUG "Checking whether system PA supports Opus";
 
-                        $modnum = $syspa->load_module("module-native-protocol-tcp",
-                                                      "auth-anonymous=1", "listen=127.0.0.1", "port=" . $self->{audio_port});
+                            if ( $syspa->is_opus_supported ) {
+                                INFO "System PA supports Opus, setting it up";
+                                $modnum = $syspa->load_module("module-native-protocol-tcp",
+                                    "auth-anoymous=1", "listen=127.0.0.1", "port=" . $self->{audio_port});
+                            } elsif ( $syspa->is_qvd_pulseaudio_installed() ) {
+                                # Chain our own PA
+                                INFO "System PA does not support Opus, chaining QVDPA";
+                                DEBUG "Setting up native protocol on local PA";
+                                $modnum = $syspa->load_module("module-native-protocol-tcp",
+                                    "auth-anonymous=1",
+                                    "listen=127.0.0.1",
+                                    "port=" . $self->{audio_secondary_port});
 
+                                $qvd_pa = QVD::Client::PulseAudio->start(
+                                    env_func => sub { $self->{client_delegate}->proxy_set_environment(@_) }
+                                );
+
+                                $qvd_pa->load_module("module-native-protocol-tcp",
+                                    "auth-anonymous=1", "listen=127.0.0.1", "port=" . $self->{audio_port});
+                                $qvd_pa->load_module("module-tunnel-sink-new",
+                                    "sink_name=QVD", "server=tcp:127.0.0.1:" . $self->{audio_secondary_port},
+                                    "sink=\@DEFAULT_SINK\@");
+                            } else {
+                                $cli->proxy_alert( level   => 'error',
+                                                   message => $self->_t("Cannot start a pulseaudio with opus compression enabled.\n" .
+                                                              "The system pulseaudio does not support compression, and qvd-pulseaudio is not installed.\n\n".
+                                                              "Falling back to uncompressed audio.\n" .
+                                                              "Bandwidth usage will be high. Usage of qvd-pulseaudio is highly recommended." ));
+
+                                $modnum = $syspa->load_module("module-native-protocol-tcp",
+                                            "auth-anonymous=1", "listen=127.0.0.1", "port=" . $self->{audio_port});
+                            }
+                        } else {
+                            $cli->proxy_alert( level   => 'warning',
+                                               message => $self->_t("Audio compression has been disabled by the user\n".
+                                                          "Bandwidth usage will be high. Usage of qvd-pulseaudio is higly recommended."));
+
+                            $modnum = $syspa->load_module("module-native-protocol-tcp",
+                                                          "auth-anonymous=1", "listen=127.0.0.1", "port=" . $self->{audio_port});
+
+                        }
                     }
                 }
             }
         }
-
         $x11_proc = $self->_start_x11( fullscreen => $opts{fullscreen} );
 
         if ($self->{audio}) {
@@ -1231,7 +1244,7 @@ sub _allocate_port {
 
 sub _t {
     # Allow usage both as a method and as a function
-    shift if ( ref(@_[0]) =~ /^QVD::/ );
+    shift if ( ref($_[0]) =~ /^QVD::/ );
     return @_;
 }
 

@@ -4,7 +4,17 @@ set -e
 
 case "$1" in
     configure)
-    update-rc.d qvd-hkd defaults
+    if [ -f /etc/init.d/qvd-hkd ]; then update-rc.d qvd-hkd defaults; else systemctl daemon-reload || true; systemctl enable qvd-hkd.service || true; fi
+    # qvd#6229: load the AppArmor profile of the LXC VMs (lxc-container-qvd)
+    # now, so that VMs start without rebooting the node (apparmor.service only
+    # loads /etc/apparmor.d at boot). Skipped when AppArmor is not enabled
+    # (kernel without it, not installed, or inside a container); a failure
+    # never aborts the installation.
+    if [ -x /sbin/apparmor_parser ] && [ -f /etc/apparmor.d/qvd-containers ] && \
+       [ -d /sys/kernel/security/apparmor ] ; then
+        apparmor_parser -r -W /etc/apparmor.d/qvd-containers || \
+            echo "QVD WARNING: could not load the AppArmor profile /etc/apparmor.d/qvd-containers; LXC VMs may not start until apparmor is reloaded." >&2
+    fi
     ;;
 
     abort-upgrade|abort-remove|abort-deconfigure)

@@ -23,6 +23,7 @@ use QVD::DB::AclsOverwriteList;
 use Mojo::JSON qw(encode_json);
 use QVD::Config;
 use QVD::Config::Core qw(core_cfg_unmangled);
+use QVD::Config::Crypto qw(is_sensitive_key is_encrypted encrypt_value);
 
 our $VERSION = '0.01';
 
@@ -69,9 +70,24 @@ sub select
     $modifiers //= {};
     my %filters = ( %{$request->get_dbi_format_filters()}, %{$modifiers->{filters} // {}} );
     my %modifiers = ( %{$request->modifiers}, %{$modifiers->{modifiers} // {}} );
+
+    # Issue #5963: HashRefInflator para listados de VM, evita la inflacion de
+    # objetos Row DBIx::Class (fuente del 99% del tiempo de "vm get" segun el
+    # estudio de rendimiento de 2021, wiki "Estudio de rendimiento de QVD API").
+    # Ambito deliberadamente estrecho por ahora (solo VM, solo listados) y con
+    # kill-switch por env var para poder desactivarlo sin rollback de codigo.
+    my $use_hri = !$ENV{QVD_API_DISABLE_HRI}
+                  && $request->table eq 'VM'
+                  && $request->qvd_object_model->type_of_action eq 'list';
+
     eval {
         $rs = $DB->resultset($request->table)->search(\%filters, \%modifiers);
-        @rows = $rs->all
+        if ($use_hri) {
+            $rs->result_class('DBIx::Class::ResultClass::HashRefInflator');
+            @rows = map { _flatten_vm_hri($_) } $rs->all;
+        } else {
+            @rows = $rs->all;
+        }
     };
 
     QVD::API::Exception->throw(exception => $@, query => 'select') if $@;
@@ -86,7 +102,79 @@ sub select
 	};
 }
 
-# Some objects in QVD have some kind of heavy info that cannot be retrieved directly 
+# Issue #5963: aplana un hashref anidado producido por HashRefInflator
+# (prefetch di/osf/vm_runtime+host/user+tenant/creation_log_entry) al mismo
+# formato plano field=>value que produce el camino normal via Row objects,
+# para que QVD::API::REST::Response lo consuma sin cambios (rama hashref ya
+# existente en _process_element). Mapa de campos identico al de
+# QVD::API::REST::Model::VM (fields_to_dbix_format_mapper) - si ese mapa
+# cambia, este debe actualizarse en paralelo.
+my %VM_FIELD_MAP = (
+    storage=>'me.storage', id=>'me.id', name=>'me.name', description=>'me.description',
+    user_id=>'me.user_id', user_name=>'user.login', osf_id=>'me.osf_id', osf_name=>'osf.name',
+    di_tag=>'me.di_tag', blocked=>'vm_runtime.blocked',
+    expiration_soft=>'vm_runtime.vm_expiration_soft', expiration_hard=>'vm_runtime.vm_expiration_hard',
+    time_until_expiration_soft=>'me.remaining_time_until_expiration_soft',
+    time_until_expiration_hard=>'me.remaining_time_until_expiration_hard',
+    state=>'vm_runtime.vm_state', host_id=>'vm_runtime.host_id', host_name=>'me.host_name',
+    di_id=>'di.id', di_version=>'di.version', di_name=>'di.path',
+    user_state=>'vm_runtime.user_state', ip=>'me.ip', mac=>'me.vm_mac',
+    next_boot_ip=>'vm_runtime.vm_address', ssh_port=>'vm_runtime.vm_ssh_port',
+    vnc_port=>'vm_runtime.vm_vnc_port', serial_port=>'vm_runtime.vm_serial_port',
+    tenant_id=>'user.tenant_id', tenant_name=>'tenant.name',
+    ip_in_use=>'vm_runtime.vm_address', di_id_in_use=>'vm_runtime.current_di_id',
+    di_name_in_use=>'vm_runtime.current_di_name', di_version_in_use=>'vm_runtime.current_di_version',
+    creation_date=>'creation_log_entry.time', creation_admin_id=>'creation_log_entry.administrator_id',
+    creation_admin_name=>'creation_log_entry.administrator_name',
+    # 'properties' se resuelve aparte via extra/_get_property_value, no aqui.
+);
+
+my $_vm_hri_mac_prefix;
+
+sub _remaining_time_from_raw
+{
+    my $raw = shift // return undef;
+    require Time::Local;
+    my ($Y,$M,$D,$h,$m,$s) = $raw =~ /^(\d+)-(\d+)-(\d+)[ T](\d+):(\d+):(\d+)/ or return undef;
+    my $diff = Time::Local::timegm($s,$m,$h,$D,$M-1,$Y) - time();
+    return { seconds_total => $diff, expired => ($diff > 0 ? 0 : 1) };
+}
+
+sub _flatten_vm_hri
+{
+    my ($row) = @_;
+    $_vm_hri_mac_prefix //= eval { QVD::Config::cfg('vm.network.mac.prefix') } // '54:52:00';
+
+    my %r;
+    while (my ($field, $dbix) = each %VM_FIELD_MAP) {
+        my ($table, $col) = $dbix =~ /^(.+)\.(.+)$/;
+        if ($table eq 'me') {
+            if ($col eq 'vm_mac') {
+                my $ip = $row->{ip};
+                $r{$field} = defined($ip)
+                    ? join(':', $_vm_hri_mac_prefix, (map sprintf('%02x',$_), (split /\./, $ip)[1..3]))
+                    : undef;
+            } elsif ($col eq 'host_name') {
+                $r{$field} = $row->{vm_runtime}{host} ? $row->{vm_runtime}{host}{name} : undef;
+            } elsif ($col eq 'remaining_time_until_expiration_soft') {
+                $r{$field} = _remaining_time_from_raw($row->{vm_runtime}{vm_expiration_soft});
+            } elsif ($col eq 'remaining_time_until_expiration_hard') {
+                $r{$field} = _remaining_time_from_raw($row->{vm_runtime}{vm_expiration_hard});
+            } else {
+                $r{$field} = $row->{$col};
+            }
+        } elsif ($table eq 'tenant') {
+            $r{$field} = $row->{user} ? $row->{user}{tenant}{$col} : undef;
+        } else {
+            $r{$field} = $row->{$table} ? $row->{$table}{$col} : undef;
+        }
+    }
+    # necesario para el uso de ->id (ahora ->{id}) en Response.pm (extra/properties)
+    $r{id} = $row->{id};
+    return \%r;
+}
+
+# Some objects in QVD have some kind of heavy info that cannot be retrieved directly
 # in the main request to the database. For example, properties and other objects related
 # to the main object in a 1 to many relation cannot be retrieved in a single step from 
 # the database with the prefeatch feature. So they are retieved in an extra  
@@ -678,10 +766,22 @@ sub config_set
 	# Raise an exception if admin cannot modify config
 	$self->check_admin_is_allowed_to_config($request);
 
+    # Issue #16: cifrar el valor si la clave es sensible (bindpass LDAP,
+    # etc.), antes de guardarlo. Cubre tanto el WAT como "qa config set",
+    # que pasan por esta misma accion. Idempotente: si ya viene cifrado
+    # (p.ej. el WAT re-guarda tal cual lo que leyo) no se vuelve a cifrar.
+    my $args = $request->arguments;
+    if (defined $args->{key} && defined $args->{value}
+        && is_sensitive_key($args->{key})
+        && !is_encrypted($args->{value}))
+    {
+        $args->{value} = encrypt_value($args->{value});
+    }
+
 	# Modify parameter if no exception is raised
     my $result = $self->create_or_update($request);
 
-    QVD::Config::reload(); # To refresh config tokens in QVD::Config 
+    QVD::Config::reload(); # To refresh config tokens in QVD::Config
 	return $result;
 }
 

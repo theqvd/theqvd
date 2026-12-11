@@ -24,7 +24,7 @@ my $db_name   = core_cfg('database.name');
 my $db_user   = core_cfg('database.user');
 my $db_host   = core_cfg('database.host');
 my $db_passwd = core_cfg('database.password');
-my $db_port   = core_cfg('database.port', 0);
+my $db_port   = core_cfg('database.port', 5432);
 
 my $db_connect_timeout = core_cfg('internal.database.client.connect.timeout');
 my $db_keepidle        = core_cfg('internal.database.client.socket.keepidle');
@@ -142,7 +142,7 @@ sub deploy {
 	}
 
 	# Create DB version
-	$db->resultset('Version')->create({ component => 'schema', version => '4.3.0' });
+	$db->resultset('Version')->create({ component => 'schema', version => '4.5.0' });
 }
 
 sub erase {
@@ -210,11 +210,7 @@ Drops all the database tables.
 
 =head1 AUTHORS
 
-Joni Salonen (jsalonen at qindel.es)
-
-Nicolas Arenas (narenas at qindel.es)
-
-Salvador FandiE<ntilde>o (sfandino@yahoo.com)
+The QVD Team E<lt>qvd@qindel.comE<gt>
 
 =head1 COPYRIGHT
 

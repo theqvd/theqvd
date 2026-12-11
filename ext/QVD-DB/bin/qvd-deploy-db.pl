@@ -6,6 +6,7 @@ use Try::Tiny;
 use Getopt::Long;
 use File::Basename;
 use QVD::DB::Simple;
+use QVD::Config::Core;
 use QVD::DB::Upgrade qw(qvd_upgrade_db_data qvd_version_upgrade_available);
 use QVD::DB::Common qw(ENUMERATES INITIAL_VALUES);
 use Text::CSV;
@@ -15,6 +16,7 @@ use Text::CSV;
 my %functions  = (
 	FILE_CONTENT => \&get_file_content,
 	CURRENT_TIME => \&get_current_time,
+	RECOVERY_PASSWORD => \&get_recovery_password,
 );
 
 # Error codes
@@ -167,6 +169,23 @@ sub get_file_content {
 sub get_current_time {
 	my ($second, $minute, $hour, $day, $month, $year) = localtime();
 	return sprintf("%04d-%02d-%02d %02d:%02d:%02d+00", $year+1900, $month+1, $day, $hour, $minute, $second);
+}
+
+# #3154: if internal.database.deploy.recovery_admin.password is set in
+# node.conf, hash that password for the recovery account (same formula as
+# password_to_token in QVD::API::REST::Model) instead of using the factory
+# hash, identical across all QVD installations since 2016.
+sub get_recovery_password {
+	my $default_hash = shift;
+	my $password = core_cfg('internal.database.deploy.recovery_admin.password', 0);
+
+	unless (defined $password) {
+		print STDERR "WARNING: internal.database.deploy.recovery_admin.password is not set in node.conf; using the factory recovery password (the same across all QVD installations). Set it in node.conf before deploy to define your own.\n";
+		return $default_hash;
+	}
+
+	require Digest::SHA;
+	return Digest::SHA::sha256_base64(core_cfg('l7r.auth.plugin.default.salt') . $password);
 }
 
 sub create_tuples_file {
